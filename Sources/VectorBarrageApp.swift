@@ -136,7 +136,56 @@ private struct NuclearFX: Identifiable, Codable {
     var point: Point2
     var age = 0.0
 }
+private enum PlayProfile: String, Codable, CaseIterable, Identifiable {
+    case arcade = "Arcade", adaptive = "Adaptive", therapy = "Therapy", senior = "Senior"
+    var id: String { rawValue }
+}
+
+private enum InputDevice: String, Codable, CaseIterable, Identifiable {
+    case unspecified = "Not specified", mouse = "Mouse", trackpad = "Trackpad"
+    case trackball = "Trackball", keyboard = "Keyboard", joystick = "Joystick"
+    case gamepad = "Gamepad", switchAccess = "Adaptive switch"
+    case gaze = "Eye-gaze pointer", head = "Head-controlled pointer", other = "Other"
+    var id: String { rawValue }
+    var guidance: String {
+        switch self {
+        case .unspecified: return "Choose the actual input device, not a device inferred from the player's condition."
+        case .mouse, .trackpad, .trackball: return "Uses the existing macOS pointer. Try single-click firing and automatic battery selection."
+        case .keyboard: return "Arrow keys move the targeting cursor; Space fires. Adjust the cursor step as needed."
+        case .joystick, .gamepad, .switchAccess: return "Requires a device that already emulates a supported pointer or keyboard input. Native controller and switch scanning support are not yet implemented."
+        case .gaze, .head: return "Requires a configured macOS-compatible pointer and selection method. No native gaze or head tracking is implemented."
+        case .other: return "Verify the device supplies a supported pointer or keyboard action before play."
+        }
+    }
+}
+
 private struct GameRules: Codable {
+    var playProfile: PlayProfile = .arcade
+    var inputDevice: InputDevice = .unspecified
+    var automaticBattery = false
+    var singleClickFire = false
+    var keyboardCursorStep = 4
+
+    static func startingRules(for profile: PlayProfile) -> GameRules {
+        var r = GameRules()
+        r.playProfile = profile
+        guard profile != .arcade else { return r }
+        r.automaticBattery = true
+        r.singleClickFire = true
+        r.missileSpeed = profile == .therapy ? 40 : (profile == .adaptive ? 50 : 60)
+        r.waveSize = profile == .therapy ? 25 : 50
+        r.missileSpawnRate = 50
+        r.explosionRadius = 150
+        r.mirvEnabled = false
+        r.meteorEnabled = false
+        r.bomberEnabled = false
+        r.nuclearEnabled = false
+        r.soundEnabled = false
+        r.reducedFlash = true
+        r.sceneryEnabled = false
+        r.randomStartHour = false
+        return r
+    }
     // Defaults are the standard arcade balance. Changes apply on New Game.
     var startingWave = 1
     var batteryAmmo = 12
@@ -176,6 +225,11 @@ private struct GameRules: Codable {
     init(from decoder: Decoder) throws {
         let d=try decoder.container(keyedBy:CodingKeys.self)
         let defaults=GameRules()
+        playProfile=try d.decodeIfPresent(PlayProfile.self,forKey:.playProfile) ?? .arcade
+        inputDevice=try d.decodeIfPresent(InputDevice.self,forKey:.inputDevice) ?? .unspecified
+        automaticBattery=try d.decodeIfPresent(Bool.self,forKey:.automaticBattery) ?? false
+        singleClickFire=try d.decodeIfPresent(Bool.self,forKey:.singleClickFire) ?? false
+        keyboardCursorStep=max(1,min(10,try d.decodeIfPresent(Int.self,forKey:.keyboardCursorStep) ?? 4))
         startingWave=try d.decodeIfPresent(Int.self,forKey:.startingWave) ?? defaults.startingWave
         batteryAmmo=try d.decodeIfPresent(Int.self,forKey:.batteryAmmo) ?? defaults.batteryAmmo
         ammoGrowth=try d.decodeIfPresent(Int.self,forKey:.ammoGrowth) ?? defaults.ammoGrowth
@@ -406,6 +460,7 @@ private final class BarrageGame: ObservableObject {
     private(set) var recordToBeat = UserDefaults.standard.integer(forKey:"VectorBarrage.highScore.v1")
     var hasUnclaimedHighScore: Bool { highScore > 0 && (highScoreInitials == "---" || highScoreInitials.isEmpty) }
     func registerHighScoreInitials(_ raw: String) {
+        guard rules.playProfile == .arcade else { return }
         let initials=String(raw.uppercased().filter { $0.isLetter }.prefix(3))
         let newRunRecord = gameOver && score >= highScore && score > recordToBeat
         guard !initials.isEmpty && (hasUnclaimedHighScore || newRunRecord) else { return }
@@ -415,7 +470,7 @@ private final class BarrageGame: ObservableObject {
     }
     @Published var score = 0 {
         didSet {
-            if score > highScore {
+            if rules.playProfile == .arcade && score > highScore {
                 highScore = score
                 UserDefaults.standard.set(score,forKey:"VectorBarrage.highScore.v1")
             }
@@ -598,6 +653,12 @@ private final class BarrageGame: ObservableObject {
     func stopFiring() { isFiringStream=false;repeatFireTime=0 }
     func fire(_ location: Point2) {
         guard running && !paused && !waiting else { return }
+        if rules.playProfile != .arcade && rules.automaticBattery {
+            let available = batteries.indices.filter { ammo[$0] > 0 }
+            if let closest = available.min(by: { abs(batteries[$0]-location.x) < abs(batteries[$1]-location.x) }) {
+                selected = closest
+            }
+        }
         guard ammo[selected] > 0 else {
             // Throttle the dry-fire click during held mouse input.
             if Date().timeIntervalSince(lastEmptySound) >= 0.4 {
@@ -624,6 +685,16 @@ private final class BarrageGame: ObservableObject {
         message = paused ? "PAUSED" : "DEFEND THE CITIES"
     }
     func key(_ input: String) {
+        if rules.playProfile != .arcade && rules.inputDevice == .keyboard {
+            let step = Double(rules.keyboardCursorStep) / 100
+            switch input {
+            case "\u{F700}": aim.y = max(0.03, aim.y-step); return
+            case "\u{F701}": aim.y = min(0.81, aim.y+step); return
+            case "\u{F702}": aim.x = max(0.02, aim.x-step); return
+            case "\u{F703}": aim.x = min(0.98, aim.x+step); return
+            default: break
+            }
+        }
         switch input.lowercased() {
         case "\r", "\n":
             if !running || gameOver { start() }
@@ -654,11 +725,11 @@ private final class BarrageGame: ObservableObject {
             meteorSpawned += 1
             nextMeteorTime=gameSeconds+Double.random(in:7.5...11.5)*100/Double(max(25,rules.meteorFrequency))
         }
-        if isFiringStream {
+        if isFiringStream && (rules.playProfile == .arcade || !rules.singleClickFire) {
             repeatFireTime += dt
             while repeatFireTime >= streamInterval {
                 repeatFireTime -= streamInterval
-                if ammo[selected] > 0 { fire(aim) }
+                if ammo[selected] > 0 || (rules.playProfile != .arcade && rules.automaticBattery && ammo.contains(where: { $0 > 0 })) { fire(aim) }
                 else { fire(aim); stopFiring(); break }
             }
         }
@@ -1145,8 +1216,9 @@ private struct CustomGameSettings: View {
                 }
                 Spacer()
                 Button("Restore Defaults") {
-                    rules=GameRules();mode = .modern;difficulty = .veteran
-                    presetName="";presetMessage="Standard arcade defaults loaded"
+                    let profile = rules.playProfile
+                    rules=GameRules.startingRules(for:profile);mode = .modern;difficulty = .veteran
+                    presetName="";presetMessage="\(profile.rawValue) defaults loaded"
                 }
             }.padding(20)
             Divider()
@@ -1213,6 +1285,38 @@ private struct CustomGameSettings: View {
             Divider()
             ScrollView {
                 Form {
+                    Section("Play Profile") {
+                        Picker("Experience",selection:Binding(get:{rules.playProfile},set:{ profile in
+                            guard profile != rules.playProfile else { return }
+                            rules=GameRules.startingRules(for:profile)
+                            presetName=""
+                            presetMessage="\(profile.rawValue) defaults loaded"
+                        })) {
+                            ForEach(PlayProfile.allCases) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.segmented)
+                        if rules.playProfile == .arcade {
+                            Text("Original Arcade rules and scoring. No player tracking is enabled.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Accessibility starting configuration; not a clinical prescription. Player records and clinical reporting are planned, not yet implemented.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if rules.playProfile != .arcade {
+                        Section("Input Device & Assistance") {
+                            Picker("Actual input device",selection:$rules.inputDevice) {
+                                ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Text(rules.inputDevice.guidance).font(.caption).foregroundStyle(.secondary)
+                            Toggle("Automatic battery selection",isOn:$rules.automaticBattery)
+                            Toggle("Single-click firing (disable held repeat)",isOn:$rules.singleClickFire)
+                            if rules.inputDevice == .keyboard {
+                                counter("Keyboard cursor step (%)",$rules.keyboardCursorStep,range:1...10)
+                            }
+                            Text("Device selection is saved with the setup and battle. Selecting a device does not automatically connect hardware.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Section("Starting Conditions") {
                         Picker("Difficulty",selection:$difficulty) {
                             ForEach(Difficulty.allCases) { Text($0.rawValue).tag($0) }
@@ -1239,8 +1343,8 @@ private struct CustomGameSettings: View {
                         counter("Three-kill blast bonus points",$rules.multiKillBonus,range:0...1000,step:50)
                     }
                     Section("Incoming Missile Threats") {
-                        percentage("Missiles per wave",$rules.waveSize,range:50...175,step:25)
-                        percentage("Incoming missile speed",$rules.missileSpeed,range:60...200,step:10)
+                        percentage("Missiles per wave",$rules.waveSize,range:rules.playProfile == .arcade ? 50...175 : 25...175,step:25)
+                        percentage("Incoming missile speed",$rules.missileSpeed,range:rules.playProfile == .arcade ? 60...200 : 20...200,step:10)
                         percentage("Incoming spawn frequency",$rules.missileSpawnRate,range:50...200,step:10)
                         Toggle("Enable MIRV splitting missiles",isOn:$rules.mirvEnabled)
                     }
@@ -1352,7 +1456,7 @@ private struct BarrageWindow: View {
                         else { saveNotice="Start a battle before saving." }
                     }
                     Button("Resume") { savedBattles=BattleStore.list();showSaved=true }
-                    if game.hasUnclaimedHighScore {
+                    if game.rules.playProfile == .arcade && game.hasUnclaimedHighScore {
                         Button("Claim High Score") {
                             initialsEntry=""
                             showInitialsEntry=true
@@ -1435,7 +1539,9 @@ private struct BarrageWindow: View {
                     .frame(width: 205)
             }
             HStack(spacing:12) {
-                Text("DRAG TO FIRE  •  TAB CHANGE BATTERY  •  T TRUCK  •  N NUCLEAR  •  P PAUSE  •  RETURN NEXT WAVE")
+                Text(game.rules.playProfile != .arcade && game.rules.inputDevice == .keyboard
+                    ? "ARROW KEYS AIM  •  SPACE FIRE  •  TAB CHANGE BATTERY  •  P PAUSE  •  RETURN NEXT WAVE"
+                    : "DRAG TO FIRE  •  TAB CHANGE BATTERY  •  T TRUCK  •  N NUCLEAR  •  P PAUSE  •  RETURN NEXT WAVE")
                     .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength:6)
@@ -1456,7 +1562,7 @@ private struct BarrageWindow: View {
             }
         }
         .onChange(of:game.gameOver) { ended in
-            if ended && game.score > game.recordToBeat && game.score > 0 {
+            if ended && game.rules.playProfile == .arcade && game.score > game.recordToBeat && game.score > 0 {
                 initialsEntry=""
                 showInitialsEntry=true
             }
