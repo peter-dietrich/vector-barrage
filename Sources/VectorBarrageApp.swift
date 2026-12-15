@@ -1437,8 +1437,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.11.16b")
-                                .help("Source build identifier: v2026.11.16a")
+                            Text("v2026.12.15a")
+                                .help("Source build identifier: v2026.12.15a")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
