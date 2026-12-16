@@ -160,7 +160,35 @@ private enum InputDevice: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+private enum TargetZone: String, Codable, CaseIterable, Identifiable {
+    case all = "Entire field", left = "Left", center = "Center", right = "Right", alternating = "Alternate left/right"
+    var id: String { rawValue }
+    func range(for index: Int) -> ClosedRange<Double> {
+        switch self {
+        case .all: return 0.04...0.96
+        case .left: return 0.04...0.32
+        case .center: return 0.34...0.66
+        case .right: return 0.68...0.96
+        case .alternating: return index.isMultiple(of: 2) ? 0.04...0.32 : 0.68...0.96
+        }
+    }
+}
+
 private struct GameRules: Codable {
+    var protectedCities = false
+    var unlimitedAmmo = false
+    var singleTarget = false
+    var targetSize = 100
+    var aimAssist = 0
+    var targetZone: TargetZone = .all
+    var steadyEffects = false
+    var predictableTargets = false
+    var adapted: Bool { playProfile != .arcade }
+    var safeCities: Bool { adapted && protectedCities }
+    var freeAmmo: Bool { adapted && unlimitedAmmo }
+    var oneTarget: Bool { adapted && singleTarget }
+    var quietEffects: Bool { adapted && steadyEffects }
+
     var playProfile: PlayProfile = .arcade
     var inputDevice: InputDevice = .unspecified
     var automaticBattery = false
@@ -172,6 +200,12 @@ private struct GameRules: Codable {
         r.playProfile = profile
         guard profile != .arcade else { return r }
         r.automaticBattery = true
+        r.protectedCities = true
+        r.unlimitedAmmo = true
+        r.singleTarget = profile == .therapy
+        r.targetSize = profile == .therapy ? 175 : 150
+        r.steadyEffects = true
+        r.predictableTargets = profile == .therapy
         r.singleClickFire = true
         r.missileSpeed = profile == .therapy ? 40 : (profile == .adaptive ? 50 : 60)
         r.waveSize = profile == .therapy ? 25 : 50
@@ -226,6 +260,14 @@ private struct GameRules: Codable {
     init(from decoder: Decoder) throws {
         let d=try decoder.container(keyedBy:CodingKeys.self)
         let defaults=GameRules()
+        protectedCities=try d.decodeIfPresent(Bool.self,forKey:.protectedCities) ?? false
+        unlimitedAmmo=try d.decodeIfPresent(Bool.self,forKey:.unlimitedAmmo) ?? false
+        singleTarget=try d.decodeIfPresent(Bool.self,forKey:.singleTarget) ?? false
+        targetSize=max(100,min(250,try d.decodeIfPresent(Int.self,forKey:.targetSize) ?? 100))
+        aimAssist=max(0,min(20,try d.decodeIfPresent(Int.self,forKey:.aimAssist) ?? 0))
+        targetZone=try d.decodeIfPresent(TargetZone.self,forKey:.targetZone) ?? .all
+        steadyEffects=try d.decodeIfPresent(Bool.self,forKey:.steadyEffects) ?? false
+        predictableTargets=try d.decodeIfPresent(Bool.self,forKey:.predictableTargets) ?? false
         playProfile=try d.decodeIfPresent(PlayProfile.self,forKey:.playProfile) ?? .arcade
         inputDevice=try d.decodeIfPresent(InputDevice.self,forKey:.inputDevice) ?? .unspecified
         automaticBattery=try d.decodeIfPresent(Bool.self,forKey:.automaticBattery) ?? false
@@ -520,7 +562,7 @@ private final class BarrageGame: ObservableObject {
         max(4,min(30,rules.batteryAmmo)) + max(0,wave-1)*max(0,rules.ammoGrowth)
     }
     func isLowAmmo(_ bank: Int) -> Bool {
-        guard ammo.indices.contains(bank) else { return false }
+        guard !rules.freeAmmo, ammo.indices.contains(bank) else { return false }
         let opening = waveOpeningAmmo.indices.contains(bank) ?
             waveOpeningAmmo[bank] : initialAmmoPerBattery
         let threshold = Int(floor(Double(opening)*Double(rules.lowAmmoPercent)/100))
@@ -552,7 +594,7 @@ private final class BarrageGame: ObservableObject {
                 missile.point.distance(missile.target) / full <= Double(rules.proximityPercent)/100
         }.count
     }
-    var proximityPulseOn: Bool { Int(gameSeconds*3).isMultiple(of:2) }
+    var proximityPulseOn: Bool { rules.quietEffects || Int(gameSeconds*3).isMultiple(of:2) }
 
     func start() {
         recordToBeat=highScore
@@ -591,6 +633,7 @@ private final class BarrageGame: ObservableObject {
            Int.random(in:0..<100) < min(80,(wave-rules.meteorFirstWave-8)*5*rules.meteorFrequency/100) {
             meteorQuota += 1
         }
+        if rules.oneTarget { meteorQuota = 0 }
         meteorSpawned=0
         nextMeteorTime=gameSeconds+4.0*100/Double(max(25,rules.meteorFrequency))
         hitStreak = 0; battlePulse = 0; tripleBonus = nil; lastAlertTone = -100
@@ -618,6 +661,7 @@ private final class BarrageGame: ObservableObject {
     func cycleBattery() { selected = (selected + 1) % batteries.count }
     func redistributeAmmo() {
         guard running && !paused && !waiting && supplyTruck == nil else { return }
+        if rules.freeAmmo { message="UNLIMITED AMMUNITION"; return }
         let total=ammo.reduce(0,+)
         guard total > 0 && ammo.max() != ammo.min() else {
             message="AMMUNITION ALREADY BALANCED"
@@ -629,7 +673,7 @@ private final class BarrageGame: ObservableObject {
     }
     func launchNuclear() {
         let bank=selected
-        guard rules.nuclearEnabled && running && !paused && !waiting &&
+        guard !rules.oneTarget && rules.nuclearEnabled && running && !paused && !waiting &&
             nuclearAvailable.indices.contains(bank) && nuclearAvailable[bank] else { return }
         guard !hostiles.isEmpty else { message="NO INBOUND TARGETS FOR NUCLEAR INTERCEPT";return }
         nuclearAvailable[bank]=false
@@ -655,12 +699,12 @@ private final class BarrageGame: ObservableObject {
     func fire(_ location: Point2) {
         guard running && !paused && !waiting else { return }
         if rules.playProfile != .arcade && rules.automaticBattery {
-            let available = batteries.indices.filter { ammo[$0] > 0 }
+            let available = batteries.indices.filter { rules.freeAmmo || ammo[$0] > 0 }
             if let closest = available.min(by: { abs(batteries[$0]-location.x) < abs(batteries[$1]-location.x) }) {
                 selected = closest
             }
         }
-        guard ammo[selected] > 0 else {
+        guard rules.freeAmmo || ammo[selected] > 0 else {
             // Throttle the dry-fire click during held mouse input.
             if Date().timeIntervalSince(lastEmptySound) >= 0.4 {
                 audio.play("empty",enabled:rules.soundEnabled)
@@ -669,9 +713,17 @@ private final class BarrageGame: ObservableObject {
             message="BATTERY \(selected+1) EMPTY — SELECT ANOTHER OR PRESS T"
             return
         }
-        let target = Point2(x: max(0.02,min(0.98,location.x)), y: max(0.03,min(0.81,location.y)))
+        var target = Point2(x: max(0.02,min(0.98,location.x)), y: max(0.03,min(0.81,location.y)))
         let launch = Point2(x: batteries[selected],y:ground)
-        ammo[selected] -= 1
+        if rules.adapted && rules.aimAssist > 0,
+           let nearby = hostiles.min(by: { $0.point.distance(location) < $1.point.distance(location) }),
+           nearby.point.distance(location) <= Double(rules.aimAssist)/100 {
+            // Approximate lead for the interceptor's travel time, bounded to the normal playing field.
+            let flight = launch.distance(nearby.point)/(1.23*Double(max(1,rules.interceptorSpeed))/100)
+            let lead = nearby.point.moved(to:nearby.target,amount:nearby.speed*flight)
+            target = Point2(x:max(0.02,min(0.98,lead.x)),y:max(0.03,min(0.81,lead.y)))
+        }
+        if !rules.freeAmmo { ammo[selected] -= 1 }
         shotsFired += 1
         defenses.append(Defense(origin:launch,point:launch,target:target))
         launches.append(LaunchFX(point:launch))
@@ -730,7 +782,7 @@ private final class BarrageGame: ObservableObject {
             repeatFireTime += dt
             while repeatFireTime >= streamInterval {
                 repeatFireTime -= streamInterval
-                if ammo[selected] > 0 || (rules.playProfile != .arcade && rules.automaticBattery && ammo.contains(where: { $0 > 0 })) { fire(aim) }
+                if rules.freeAmmo || ammo[selected] > 0 || (rules.playProfile != .arcade && rules.automaticBattery && ammo.contains(where: { $0 > 0 })) { fire(aim) }
                 else { fire(aim); stopFiring(); break }
             }
         }
@@ -778,7 +830,7 @@ private final class BarrageGame: ObservableObject {
             message="NUCLEAR INTERCEPT — \(quota) THREATS NEUTRALIZED"
             audio.play("airburst",enabled:rules.soundEnabled)
         }
-        if rules.bomberEnabled && wave >= rules.bomberFirstWave && gameSeconds >= nextBomberTime && bomber == nil {
+        if !rules.oneTarget && rules.bomberEnabled && wave >= rules.bomberFirstWave && gameSeconds >= nextBomberTime && bomber == nil {
             let direction=Bool.random() ? 1.0 : -1.0
             bomber=StealthBomber(point:Point2(x:direction > 0 ? -0.07 : 1.07,
                 y:Double.random(in:0.20...0.37)),direction:direction,
@@ -828,12 +880,16 @@ private final class BarrageGame: ObservableObject {
             bomb.point.y += bomb.velocityY*dt
             if bomb.point.y >= ground {
                 if cities.indices.contains(bomb.targetCity) && cities[bomb.targetCity] {
-                    cities[bomb.targetCity]=false
-                    nuclear.append(NuclearFX(point:Point2(x:cityLocations[bomb.targetCity],y:ground)))
-                    audio.play("city",enabled:rules.soundEnabled)
-                    combo=0
-                    battlePulse=max(battlePulse,0.75)
-                    message="BOMBER STRIKE — CITY \(bomb.targetCity+1) LOST"
+                    if rules.safeCities {
+                        message="TARGET MISSED — CITY PROTECTED"
+                    } else {
+                        cities[bomb.targetCity]=false
+                        nuclear.append(NuclearFX(point:Point2(x:cityLocations[bomb.targetCity],y:ground)))
+                        audio.play("city",enabled:rules.soundEnabled)
+                        combo=0
+                        battlePulse=max(battlePulse,0.75)
+                        message="BOMBER STRIKE — CITY \(bomb.targetCity+1) LOST"
+                    }
                 }
                 impacts.append(ImpactFX(point:bomb.point,danger:true,points:0))
             } else if let hitBlast=bursts.first(where: {
@@ -872,7 +928,7 @@ private final class BarrageGame: ObservableObject {
         }
         if recovery == 0 { spawnTimer += dt }
         let interval = max(0.24,difficulty.interval * pow(0.94,Double(wave-1)) * 100/Double(max(25,rules.missileSpawnRate)))
-        if recovery == 0 && spawned < quota && spawnTimer >= interval && hostiles.count < (difficulty == .ace ? 10 : 8) {
+        if recovery == 0 && spawned < quota && spawnTimer >= interval && hostiles.count < (rules.oneTarget ? 1 : (difficulty == .ace ? 10 : 8)) && (!rules.oneTarget || (defenses.isEmpty && !bursts.contains(where: { !$0.hostile }))) {
             spawnTimer -= interval
             spawnEnemy()
             spawned += 1
@@ -880,7 +936,7 @@ private final class BarrageGame: ObservableObject {
         var children: [Hostile] = []
         for i in hostiles.indices {
             hostiles[i].point = hostiles[i].point.moved(to:hostiles[i].target,amount:hostiles[i].speed*dt)
-            if hostiles[i].splits && !hostiles[i].hasSplit && hostiles[i].point.y > 0.38 {
+            if !rules.oneTarget && hostiles[i].splits && !hostiles[i].hasSplit && hostiles[i].point.y > 0.38 {
                 hostiles[i].hasSplit = true
                 let origin = hostiles[i].point
                 for offset in [-0.11,0.11] {
@@ -934,9 +990,11 @@ private final class BarrageGame: ObservableObject {
                 if let city=cityLocations.indices.min(by: {
                     abs(cityLocations[$0]-meteor.target.x) < abs(cityLocations[$1]-meteor.target.x)
                 }), cities[city] {
-                    cities[city]=false
-                    nuclear.append(NuclearFX(point:Point2(x:cityLocations[city],y:ground)))
-                    audio.play("city",enabled:rules.soundEnabled)
+                    if !rules.safeCities {
+                        cities[city]=false
+                        nuclear.append(NuclearFX(point:Point2(x:cityLocations[city],y:ground)))
+                        audio.play("city",enabled:rules.soundEnabled)
+                    }
                 }
                 screenShake=max(screenShake,0.8)
                 meteorFlash=max(meteorFlash,0.50)
@@ -988,11 +1046,15 @@ private final class BarrageGame: ObservableObject {
                 if let hit = cityLocations.indices.min(by: {
                     abs(cityLocations[$0]-missile.target.x) < abs(cityLocations[$1]-missile.target.x)
                 }), abs(cityLocations[hit]-missile.target.x) < 0.09, cities[hit] {
-                    cities[hit] = false
-                    nuclear.append(NuclearFX(point:Point2(x:cityLocations[hit],y:ground)))
-                    audio.play("city",enabled:rules.soundEnabled)
-                    combo = 0
-                    message = "CITY LOST — \(alive) REMAINING"
+                    if rules.safeCities {
+                        message = "TARGET MISSED — CITY PROTECTED"
+                    } else {
+                        cities[hit] = false
+                        nuclear.append(NuclearFX(point:Point2(x:cityLocations[hit],y:ground)))
+                        audio.play("city",enabled:rules.soundEnabled)
+                        combo = 0
+                        message = "CITY LOST — \(alive) REMAINING"
+                    }
                 }
                 impacts.append(ImpactFX(point:missile.point,danger:true,points:0))
                 battlePulse = max(battlePulse,0.63)
@@ -1120,24 +1182,34 @@ private final class BarrageGame: ObservableObject {
     }
     private func spawnEnemy() {
         let targets = cityLocations.indices.filter { cities[$0] }
-        guard let i = targets.randomElement() else { return }
+        let zone = rules.adapted ? rules.targetZone.range(for: spawned) : TargetZone.all.range(for: spawned)
+        let zoned = rules.adapted && rules.targetZone != .all
+        let candidates = zoned ? targets.filter { zone.contains(cityLocations[$0]) } : targets
+        // Keep zoned practice in its region even if all cities there have been destroyed.
+        let eligible = candidates.isEmpty && zoned ? cityLocations.indices.filter { zone.contains(cityLocations[$0]) } : candidates
+        guard !eligible.isEmpty else { return }
+        let predictable = rules.adapted && rules.predictableTargets
+        let i = predictable ? eligible[spawned % eligible.count] : eligible.randomElement()!
         let originX: Double
-        switch pattern {
+        if zoned || predictable {
+            let bounds = zoned ? zone : 0.04...0.96
+            originX = predictable ? cityLocations[i] : Double.random(in:bounds)
+        } else { switch pattern {
         case .wide: originX = Double.random(in:0.04...0.96)
         case .flank: originX = Double.random(in:0.03...0.19) + (spawned.isMultiple(of:2) ? 0 : 0.78)
         case .cluster: originX = Double.random(in:0.35...0.65)
         case .mirv: originX = Double.random(in:0.12...0.88)
-        }
+        } }
         let origin = Point2(x:originX,y:0.02)
         // Higher waves increase BOTH speed and variability per spawned missile;
         // the upper bound limits impossible late-wave reaction times.
         let variance=min(0.43,0.10+Double(max(0,wave-1))*0.025)
         let progression=min(1.90,1.0+Double(max(0,wave-1))*0.045)
-        let randomSpeed=Double.random(in:(1.0-variance)...(1.0+variance))
+        let randomSpeed=predictable ? 1.0 : Double.random(in:(1.0-variance)...(1.0+variance))
         hostiles.append(Hostile(origin:origin,point:origin,
             target:Point2(x:cityLocations[i],y:ground),
             speed:min(0.32,0.084*progression*difficulty.multiplier*Double(rules.missileSpeed)/100*randomSpeed),
-            splits:rules.mirvEnabled && wave >= 3 && (pattern == .mirv ? spawned.isMultiple(of:3) :
+            splits:!rules.oneTarget && !predictable && !zoned && rules.mirvEnabled && wave >= 3 && (pattern == .mirv ? spawned.isMultiple(of:3) :
                 Int.random(in:0..<100) < min(28,6+wave*2))))
     }
 }
@@ -1339,6 +1411,7 @@ private struct PlayerProfilePanel: View {
         if !needs.isDisjoint(with: [.autism, .sensory, .brainInjury]) {
             rules.soundEnabled = false; rules.reducedFlash = true
             rules.sceneryEnabled = false; rules.randomStartHour = false
+            rules.steadyEffects = true; rules.predictableTargets = true
         }
         if !needs.isDisjoint(with: [.attention, .brainInjury, .cognition, .developmental, .down]) {
             rules.waveSize = min(rules.waveSize, 50)
@@ -1348,6 +1421,7 @@ private struct PlayerProfilePanel: View {
         if !needs.isDisjoint(with: [.cerebralPalsy, .coordination, .stroke, .tremor, .ms, .arthritis, .limitedMovement]) {
             rules.automaticBattery = true; rules.singleClickFire = true
             rules.explosionRadius = max(rules.explosionRadius, 150)
+            rules.targetSize = max(rules.targetSize, 150)
         }
         if needs.contains(.vision) { mode = .classic }
         status = "Suggested settings applied. Review and adjust before starting."
@@ -1542,6 +1616,23 @@ private struct CustomGameSettings: View {
                         Section("Local Player") {
                             PlayerProfilePanel(rules: $rules, mode: $mode)
                         }
+                        Section("Adaptive Gameplay") {
+                            Toggle("Protect cities from destruction",isOn:$rules.protectedCities)
+                            Toggle("Unlimited regular interceptors",isOn:$rules.unlimitedAmmo)
+                            Toggle("Single incoming target at a time",isOn:$rules.singleTarget)
+                            if rules.singleTarget {
+                                Text("Single-target practice suppresses bombers, meteors, splitting missiles and nuclear interceptors; waits for prior defensive blasts to clear.").font(.caption).foregroundStyle(.secondary)
+                            }
+                            percentage("Target marker size",$rules.targetSize,range:100...250,step:25)
+                            percentage("Aim assistance (distance tolerance)",$rules.aimAssist,range:0...20,step:5)
+                            Text("Assistance leads nearby targets when you fire. Zero means off. Marker size is visual; blast radius is separately adjustable.").font(.caption).foregroundStyle(.secondary)
+                            Picker("Missile placement",selection:$rules.targetZone) {
+                                ForEach(TargetZone.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Toggle("Predictable missile paths and speed",isOn:$rules.predictableTargets)
+                            Toggle("Suppress screen flashes, shake and alert blinking",isOn:$rules.steadyEffects)
+                            Text("Moving targets and local animated effects remain visible. This setting is not a guarantee of photosensitivity safety.").font(.caption).foregroundStyle(.secondary)
+                        }
                         Section("Input Device & Assistance") {
                             Picker("Actual input device",selection:$rules.inputDevice) {
                                 ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
@@ -1676,8 +1767,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15b")
-                                .help("Source build identifier: v2026.12.15b")
+                            Text("v2026.12.15c")
+                                .help("Source build identifier: v2026.12.15c")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
@@ -1999,7 +2090,7 @@ private struct BarrageWindow: View {
     private func draw(context: GraphicsContext, size: CGSize) {
         var ctx = context
         let w=size.width, h=size.height
-        if game.screenShake > 0 && game.mode == .modern && !game.rules.reducedFlash {
+        if game.screenShake > 0 && game.mode == .modern && !game.rules.reducedFlash && !game.rules.quietEffects {
             let amplitude=CGFloat(game.screenShake*9)
             let clock=Date().timeIntervalSinceReferenceDate
             ctx.translateBy(x:sin(clock*83)*amplitude,y:cos(clock*67)*amplitude*0.55)
@@ -2195,7 +2286,7 @@ private struct BarrageWindow: View {
                 let part=Path(ellipseIn:CGRect(x:px-2.4,y:py-2.4,width:4.8,height:4.8))
                 ctx.fill(part,with:.color((n.isMultiple(of:3) ? Color.white : fire).opacity(life)))
             }
-            if t < 0.55 {
+            if t < 0.55 && !game.rules.quietEffects {
                 let flashEnvelope=pow(max(0,1-t/0.55),1.7)
                 let maxAlpha=game.rules.reducedFlash ? 0.16 : 0.80
                 ctx.fill(Path(CGRect(x:0,y:0,width:w,height:h)),
@@ -2432,6 +2523,11 @@ private struct BarrageWindow: View {
         for missile in game.hostiles {
             let p=point(missile.point)
             let source=point(missile.origin)
+            if game.rules.adapted && game.rules.targetSize > 100 {
+                let radius = CGFloat(9 * Double(game.rules.targetSize)/100)
+                ctx.stroke(Path(ellipseIn:CGRect(x:p.x-radius,y:p.y-radius,width:radius*2,height:radius*2)),
+                           with:.color(.white.opacity(0.88)),lineWidth:2.0)
+            }
             let delta=CGVector(dx:p.x-source.x,dy:p.y-source.y)
             let length=max(1,hypot(delta.dx,delta.dy))
             let ux=delta.dx/length, uy=delta.dy/length
@@ -2498,12 +2594,12 @@ private struct BarrageWindow: View {
             ctx.fill(ring,with:.color((blast.hostile ? orange : cyan).opacity(modern ? 0.16 : 0.09)))
             ctx.stroke(ring,with:.color(blast.hostile ? orange : .white),lineWidth:modern ? 2.8 : 1.7)
         }
-        if game.meteorFlash > 0 {
+        if game.meteorFlash > 0 && !game.rules.quietEffects {
             let flashOpacity = game.meteorFlash * (game.rules.reducedFlash ? 0.20 : 0.62)
             ctx.fill(Path(CGRect(x:0,y:0,width:w,height:h)),
                      with:.color(Color.white.opacity(flashOpacity)))
         }
-        if modern && game.battlePulse > 0 {
+        if modern && game.battlePulse > 0 && !game.rules.quietEffects {
             let danger=game.impacts.contains(where: { $0.danger && $0.age < 0.24 })
             ctx.fill(Path(CGRect(x:0,y:0,width:w,height:h)),
                      with:.color((danger ? Color.red : Color.white).opacity(game.battlePulse*0.14)))
@@ -2663,7 +2759,7 @@ private struct BarrageTelemetry: View {
                             .foregroundStyle(game.isLowAmmo(i) ? Color.orange :
                                 (game.selected == i ? amber : muted))
                         Spacer(minLength: 1)
-                        Text(String(format:"%02d",game.ammo[i]))
+                        Text(game.rules.freeAmmo ? "∞" : String(format:"%02d",game.ammo[i]))
                             .font(.system(size:18,weight:.bold,design:.monospaced))
                             .monospacedDigit()
                             .foregroundStyle(game.isLowAmmo(i) ?
