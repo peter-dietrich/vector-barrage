@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15i"
+    var build = "2026.12.15j"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -529,7 +529,7 @@ private struct PlayerSession: Codable, Identifiable {
     var measurementRevision: String {
         // These releases share the same Balanced12 gameplay and event measurement code.
         // Unknown future builds remain separate until their measurement equivalence is reviewed.
-        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i"].contains(build) ? "Balanced12-r1" : build
+        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j"].contains(build) ? "Balanced12-r1" : build
     }
     var comparisonKey: String { [protocolID ?? "", measurementRevision, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
     var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
@@ -2345,6 +2345,64 @@ private struct CustomGameSettings: View {
     @State private var playerStatus = ""
     @State private var playerName = ""
     private var availableTabs: [CustomGameTab] { rules.adapted ? CustomGameTab.allCases : [.gameplay,.setups] }
+    // Always derive a visible panel from the current experience, even during SwiftUI
+    // binding updates or loading a saved setup with a different profile.
+    private var visibleTab: CustomGameTab { availableTabs.contains(tab) ? tab : .gameplay }
+    private func selectProfile(_ profile: PlayProfile) {
+        guard profile != rules.playProfile else { return }
+        var next = GameRules.startingRules(for:profile)
+        if profile != .arcade { next.inputDevice = rules.inputDevice }
+        tab = profile == .arcade ? .gameplay : .player
+        presetName = ""
+        presetMessage = ""
+        if profile == .arcade { trackSession = false }
+        rules = next
+    }
+    private func restoreGameDefaults() {
+        let profile = rules.playProfile
+        var next = GameRules.startingRules(for:profile)
+        if profile != .arcade { next.inputDevice = rules.inputDevice }
+        rules = next
+        mode = .modern
+        difficulty = .veteran
+        presetName = ""
+        presetMessage = "Game defaults restored."
+    }
+    private var profileSelector: some View {
+        HStack(spacing:6) {
+            Text("Experience").font(.subheadline.weight(.medium))
+            ForEach(PlayProfile.allCases) { profile in
+                Button { selectProfile(profile) } label: {
+                    Text(profile.rawValue)
+                        .font(.system(size:13,weight:rules.playProfile == profile ? .semibold : .regular))
+                        .frame(maxWidth:.infinity)
+                        .padding(.vertical,8)
+                        .background(rules.playProfile == profile ? Color.cyan.opacity(0.24) : Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:6))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                 .accessibilityAddTraits(rules.playProfile == profile ? .isSelected : [])
+            }
+        }
+    }
+    private var tabSelector: some View {
+        HStack(spacing:6) {
+            ForEach(availableTabs) { item in
+                Button { tab = item } label: {
+                    VStack(spacing:4) {
+                        Text(item.rawValue)
+                            .font(.system(size:13,weight:visibleTab == item ? .semibold : .regular))
+                            .lineLimit(1)
+                        Capsule().fill(visibleTab == item ? Color.cyan : Color.clear).frame(height:2)
+                    }
+                    .frame(maxWidth:.infinity)
+                    .padding(.vertical,7)
+                    .background(visibleTab == item ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                 .accessibilityAddTraits(visibleTab == item ? .isSelected : [])
+            }
+        }
+    }
     private var missingDevice: Bool { rules.adapted && trackSession && player != nil && purpose.fixedProtocol && rules.inputDevice == .unspecified }
     private var missingPlayer: Bool { rules.adapted && trackSession && player == nil }
     var onCancel: () -> Void
@@ -2401,7 +2459,9 @@ private struct CustomGameSettings: View {
                         Menu("Load Saved Setup") {
                             ForEach(presets) { preset in
                                 Button(preset.name) {
+                                    tab = .setups
                                     rules=preset.rules;mode=preset.mode;difficulty=preset.difficulty
+                                    if !preset.rules.adapted { trackSession = false }
                                     presetName=preset.name
                                     presetMessage="Loaded “\(preset.name)” — choose Apply & Start to play"
                                 }
@@ -2433,9 +2493,9 @@ private struct CustomGameSettings: View {
     private var playerPanel: some View {
         ScrollView {
             Form {
-                Section(tab == .goals ? "Individual goals" : tab == .history ? "Player history & progress" : "Player profile") {
+                Section(visibleTab == .goals ? "Individual goals" : visibleTab == .history ? "Player history & progress" : "Player profile") {
                     PlayerProfilePanel(rules:$rules,mode:$mode,selection:$player,activePlayer:activePlayer,
-                                       showHistory:tab == .history,showGoals:tab == .goals,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
+                                       showHistory:visibleTab == .history,showGoals:visibleTab == .goals,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
                                        playerStatus:$playerStatus,playerName:$playerName)
                 }
             }.formStyle(.grouped).padding(.horizontal,8)
@@ -2601,52 +2661,30 @@ private struct CustomGameSettings: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Restore Game Defaults") {
-                        let profile = rules.playProfile
-                        let device = rules.inputDevice
-                        rules=GameRules.startingRules(for:profile)
-                        if profile != .arcade { rules.inputDevice = device }
-                        mode = .modern;difficulty = .veteran
-                        presetName="";presetMessage="\(profile.rawValue) defaults loaded"
-                    }
+                    Button("Restore Game Defaults",action:restoreGameDefaults)
                 }
-                Picker("Experience",selection:Binding(get:{rules.playProfile},set:{ profile in
-                    guard profile != rules.playProfile else { return }
-                    let device = rules.inputDevice
-                    rules=GameRules.startingRules(for:profile)
-                    if profile != .arcade { rules.inputDevice = device }
-                    presetName=""
-                    presetMessage="\(profile.rawValue) defaults loaded"
-                    tab = profile == .arcade ? .gameplay : .player
-                })) {
-                    ForEach(PlayProfile.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented)
+                profileSelector
                 Text(rules.adapted ? "Player records are optional. Suggestions are adjustable, not clinical prescriptions." : "Original Arcade rules and scoring. No player tracking.")
                     .font(.caption).foregroundStyle(.secondary)
-                HStack(spacing:6) {
-                    ForEach(availableTabs) { item in
-                        Button {
-                            tab = item
-                        } label: {
-                            Text(item.rawValue).font(.system(size:13,weight:tab == item ? .semibold : .regular))
-                                .frame(maxWidth:.infinity).padding(.vertical,8)
-                                .background(tab == item ? Color.cyan.opacity(0.19) : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius:6))
-                        }.buttonStyle(.plain)
-                    }
-                }
+                tabSelector
             }.padding(18)
             Divider()
             ZStack {
+                // Keep the player editor mounted across adaptive tabs so unsaved edits
+                // and the footer's save action continue to work.
                 if rules.adapted {
+                    let showingPlayer = visibleTab == .player || visibleTab == .history || visibleTab == .goals
                     playerPanel
-                        .opacity(tab == .player || tab == .history || tab == .goals ? 1 : 0)
-                        .allowsHitTesting(tab == .player || tab == .history || tab == .goals)
-                        .accessibilityHidden(tab != .player && tab != .history && tab != .goals)
+                        .opacity(showingPlayer ? 1 : 0)
+                        .allowsHitTesting(showingPlayer)
+                        .accessibilityHidden(!showingPlayer)
                 }
-                if rules.adapted && tab == .session { sessionPanel }
-                if tab == .gameplay { gameplayPanel }
-                if tab == .setups { setupsPanel }
+                switch visibleTab {
+                case .gameplay: gameplayPanel
+                case .setups: setupsPanel
+                case .session: sessionPanel
+                case .player,.history,.goals: EmptyView()
+                }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
             Divider()
             VStack(alignment:.leading,spacing:8) {
@@ -2681,7 +2719,8 @@ private struct CustomGameSettings: View {
         .frame(width:820,height:740)
         .onAppear { presets=BarragePresetStore.all(); tab = rules.adapted ? .player : .gameplay }
         .onChange(of:rules.playProfile) { profile in
-            if profile == .arcade && !availableTabs.contains(tab) { tab = .gameplay }
+            if !availableTabs.contains(tab) { tab = .gameplay }
+            if profile == .arcade { trackSession = false }
         }
         .onChange(of:player) { id in if id == nil { trackSession = false } }
     }
@@ -2713,8 +2752,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15i")
-                                .help("Source build identifier: v2026.12.15i")
+                            Text("v2026.12.15j")
+                                .help("Source build identifier: v2026.12.15j")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
