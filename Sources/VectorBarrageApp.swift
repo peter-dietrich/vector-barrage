@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15h"
+    var build = "2026.12.15j"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -526,7 +526,12 @@ private struct PlayerSession: Codable, Identifiable {
         !changedSettings && viewportChanged != true && (viewportWidth ?? 0) > 0 && (viewportHeight ?? 0) > 0 &&
         targetsResolved == MeasurementProtocol.cities.count && rules.inputDevice != .unspecified
     }
-    var comparisonKey: String { [protocolID ?? "", build, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
+    var measurementRevision: String {
+        // These releases share the same Balanced12 gameplay and event measurement code.
+        // Unknown future builds remain separate until their measurement equivalence is reviewed.
+        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j"].contains(build) ? "Balanced12-r1" : build
+    }
+    var comparisonKey: String { [protocolID ?? "", measurementRevision, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
     var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
     var meanDelay: Double? { responseCount > 0 ? responseSum/Double(responseCount) : nil }
     var viewportLabel: String { "\(viewportWidth ?? 0) × \(viewportHeight ?? 0) pt" }
@@ -1566,6 +1571,64 @@ private struct LocalPlayerProfile: Codable, Identifiable {
     var savedRules: GameRules? = nil
     var sessions: [PlayerSession]? = nil
     var baselineIDs: [UUID]? = nil
+    var goals: [PlayerGoal]? = nil
+}
+
+private enum GoalMetric: String, Codable, CaseIterable, Identifiable {
+    case interception = "Target interception"
+    case left = "Left-region interception"
+    case center = "Center-region interception"
+    case right = "Right-region interception"
+    case firstShot = "Mean first-shot delay"
+    var id: String { rawValue }
+    var unit: String { self == .firstShot ? "s" : "%" }
+    var lowerIsBetter: Bool { self == .firstShot }
+    func value(_ session: PlayerSession) -> Double? {
+        guard session.comparable else { return nil }
+        if self == .interception { return session.targetRate }
+        if self == .firstShot {
+            // A mean based on only the quickest responded-to targets is not comparable.
+            return session.responseCount == session.targetsPresented && session.targetsPresented == 12 ? session.meanDelay : nil
+        }
+        let index = self == .left ? 0 : self == .center ? 1 : 2
+        guard session.regions.indices.contains(index) else { return nil }
+        let region = session.regions[index], total = region.intercepted + region.missed
+        guard total == 4 else { return nil }
+        return Double(region.intercepted)*100/Double(total)
+    }
+    func formatted(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return String(format:lowerIsBetter ? "%.2f" : "%.0f",value) + " " + unit
+    }
+}
+private struct PlayerGoal: Codable, Identifiable {
+    var id = UUID()
+    var title: String
+    var metric: GoalMetric
+    var baselineID: UUID
+    var target: Double
+    var consecutive: Int
+    var created = Date()
+    var reviewDate: Date?
+    var notes: String
+    var archived = false
+    func baseline(in records: [PlayerSession]) -> PlayerSession? {
+        records.first { $0.id == baselineID }
+    }
+    func followups(in records: [PlayerSession]) -> [PlayerSession] {
+        guard let base = baseline(in:records) else { return [] }
+        return records.filter { $0.id != base.id && $0.started >= created && $0.comparable && $0.comparisonKey == base.comparisonKey }
+            .sorted { $0.started < $1.started }
+    }
+    func meets(_ value: Double) -> Bool { metric.lowerIsBetter ? value <= target : value >= target }
+    func streak(in records: [PlayerSession]) -> Int {
+        var count = 0
+        for session in followups(in:records).reversed() {
+            guard let value = metric.value(session),meets(value) else { break }
+            count += 1
+        }
+        return count
+    }
 }
 
 private enum LocalPlayerStore {
@@ -1614,6 +1677,7 @@ private struct PlayerProfilePanel: View {
     @Binding var selection: UUID?
     var activePlayer: UUID?
     var showHistory: Bool
+    var showGoals: Bool
     @Binding var saveRequest: Int
     @Binding var saveEnabled: Bool
     @Binding var playerStatus: String
@@ -1659,7 +1723,7 @@ private struct PlayerProfilePanel: View {
         do {
             // Re-read the current records so a failed read or another open window cannot erase other players.
             var updated = try LocalPlayerStore.load()
-            if let index = updated.firstIndex(where: { $0.id == p.id }) { p.sessions = updated[index].sessions; p.baselineIDs = updated[index].baselineIDs; updated[index] = p }
+            if let index = updated.firstIndex(where: { $0.id == p.id }) { p.sessions = updated[index].sessions; p.baselineIDs = updated[index].baselineIDs; p.goals = updated[index].goals; updated[index] = p }
             else { updated.append(p) }
             try LocalPlayerStore.save(updated)
             profiles = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1723,7 +1787,7 @@ private struct PlayerProfilePanel: View {
                     }
                 } else if id == nil { draft = LocalPlayerProfile() }
             }
-            if !showHistory {
+            if !showHistory && !showGoals {
             TextField("Name, nickname or patient identifier", text: $draft.name)
                 .textFieldStyle(.roundedBorder)
             Picker("Age group (optional)", selection: $draft.age) {
@@ -1767,6 +1831,25 @@ private struct PlayerProfilePanel: View {
                     .disabled(!canWrite || selection == nil || selection == activePlayer)
             }
             Text("Use Save Player in the footer to save your profile and the current game settings without starting a game.").font(.caption).foregroundStyle(.secondary)
+            } else if showGoals {
+                if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
+                    PlayerGoalsPanel(player:saved,canEdit:canWrite,onSave:{ goal in
+                        do {
+                            var updated = try LocalPlayerStore.load()
+                            guard let index = updated.firstIndex(where: { $0.id == id }) else { return false }
+                            var goals = updated[index].goals ?? []
+                            if let i = goals.firstIndex(where: { $0.id == goal.id }) { goals[i] = goal }
+                            else { goals.append(goal) }
+                            updated[index].goals = goals
+                            try LocalPlayerStore.save(updated)
+                            profiles = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                            // Preserve unsaved profile edits when updating goals.
+                            draft.goals = goals
+                            status = "Goal saved locally."
+                            return true
+                        } catch { status = error.localizedDescription; return false }
+                    }).id(saved.id)
+                } else { Text("Select or save a named player before creating a goal.").foregroundStyle(.secondary) }
             } else {
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 PlayerDashboard(player:saved).id(saved.id)
@@ -1827,6 +1910,146 @@ private struct PlayerProfilePanel: View {
             Button("Delete", role: .destructive, action: remove)
             Button("Cancel", role: .cancel) {}
         }
+    }
+}
+
+private struct PlayerGoalsPanel: View {
+    let player: LocalPlayerProfile
+    let canEdit: Bool
+    let onSave: (PlayerGoal) -> Bool
+    @State private var adding = false
+    @State private var title = ""
+    @State private var metric: GoalMetric = .interception
+    @State private var baselineID: UUID?
+    @State private var target = 75.0
+    @State private var consecutive = 3
+    @State private var hasReviewDate = false
+    @State private var reviewDate = Date()
+    @State private var notes = ""
+    @State private var showArchived = false
+    private var records: [PlayerSession] { player.sessions ?? [] }
+    private var baselines: [PlayerSession] {
+        records.filter { metric.value($0) != nil }.sorted { $0.started > $1.started }
+    }
+    private var selectedBaseline: PlayerSession? { baselines.first { $0.id == baselineID } }
+    private var canSave: Bool {
+        canEdit && !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && selectedBaseline != nil &&
+        target.isFinite && (metric.lowerIsBetter ? target > 0 : target >= 0 && target <= 100)
+    }
+    private func reset() {
+        title = ""; metric = .interception; baselineID = nil; target = 75
+        consecutive = 3; hasReviewDate = false; reviewDate = Date(); notes = ""
+    }
+    private func goalHeader(_ goal: PlayerGoal, met: Bool, hasFollowup: Bool) -> some View {
+        let status: String
+        let color: Color
+        if goal.archived { status = "Archived"; color = .secondary }
+        else if met { status = "Criterion met"; color = .green }
+        else if !hasFollowup { status = "Awaiting follow-up"; color = .cyan }
+        else { status = "In progress"; color = .cyan }
+        return HStack {
+            Text(goal.title).font(.headline)
+            Spacer()
+            Text(status).font(.caption.bold()).foregroundStyle(color)
+        }
+    }
+    @ViewBuilder
+    private func goalBaseline(_ goal: PlayerGoal) -> some View {
+        if let base = goal.baseline(in:records) {
+            let setup = "Setup: " + base.deviceLabel + " • " + base.viewportLabel + " • " + (base.protocolID ?? "No protocol")
+            let baselineValue = goal.metric.formatted(goal.metric.value(base))
+            let baselineDate = base.started.formatted(date:.abbreviated,time:.omitted)
+            Text(setup).font(.caption)
+            Text("Baseline: " + baselineValue + " · " + baselineDate).font(.caption)
+        } else {
+            Text("Baseline unavailable; progress cannot be assessed.").font(.caption).foregroundStyle(Color.orange)
+        }
+    }
+    @ViewBuilder
+    private func goalDetails(_ goal: PlayerGoal) -> some View {
+        if let date = goal.reviewDate {
+            Text("Review: " + date.formatted(date:.abbreviated,time:.omitted)).font(.caption)
+        }
+        if !goal.notes.isEmpty { Text(goal.notes).font(.caption) }
+        Button(goal.archived ? "Restore Goal" : "Archive Goal") {
+            var changed = goal
+            changed.archived.toggle()
+            _ = onSave(changed)
+        }.disabled(!canEdit)
+    }
+    private func goalCard(_ goal: PlayerGoal) -> some View {
+        let sessions: [PlayerSession] = goal.followups(in:records)
+        let value: Double? = sessions.last.flatMap { goal.metric.value($0) }
+        let streak: Int = goal.streak(in:records)
+        let targetLabel: String = goal.metric.rawValue + " • " + (goal.metric.lowerIsBetter ? "At most " : "At least ") + goal.metric.formatted(goal.target)
+        let latestLabel: String = "Latest matched follow-up: " + goal.metric.formatted(value) + " • \(sessions.count) follow-up sessions"
+        let progress: Double = Double(Swift.min(streak,goal.consecutive))
+        let required: Double = Double(Swift.max(1,goal.consecutive))
+        return VStack(alignment:.leading,spacing:7) {
+            goalHeader(goal,met:streak >= goal.consecutive,hasFollowup:!sessions.isEmpty)
+            Text(targetLabel)
+            goalBaseline(goal)
+            Text(latestLabel).font(.caption)
+            ProgressView(value:progress,total:required)
+            Text("\(streak) consecutive qualifying sessions; \(goal.consecutive) required.").font(.caption)
+            goalDetails(goal)
+        }
+        .padding(12)
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:8))
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text("Individual goals").font(.title2.bold())
+                Spacer()
+                Button("New Goal") { reset(); adding = true }.disabled(!canEdit)
+            }
+            Text("Set individualized game-performance objectives from a completed, comparable measurement session. These are not clinical outcome measures.").font(.caption).foregroundStyle(.secondary)
+            if adding {
+                VStack(alignment:.leading,spacing:10) {
+                    TextField("Goal name",text:$title)
+                    Picker("Measure",selection:$metric) {
+                        ForEach(GoalMetric.allCases) { Text($0.rawValue).tag($0) }
+                    }.onChange(of:metric) { m in baselineID = nil; target = m.lowerIsBetter ? 3 : 75 }
+                    Picker("Baseline session",selection:$baselineID) {
+                        Text("Select a completed session").tag(Optional<UUID>.none)
+                        ForEach(baselines) { row in
+                            Text(row.started.formatted(date:.abbreviated,time:.shortened) + " • " + row.deviceLabel + " • " + metric.formatted(metric.value(row))).tag(Optional(row.id))
+                        }
+                    }
+                    if baselines.isEmpty {
+                        Text("Complete a suitable fixed measurement first. Delay goals require a response to all 12 targets.").font(.caption).foregroundStyle(.orange)
+                    }
+                    if let base = selectedBaseline {
+                        Text("Baseline: " + metric.formatted(metric.value(base)) + " • " + base.viewportLabel).font(.caption)
+                    }
+                    if metric.lowerIsBetter {
+                        Stepper("Target: " + metric.formatted(target),value:$target,in:0.25...20,step:0.25)
+                    } else {
+                        Stepper("Target: " + metric.formatted(target),value:$target,in:0...100,step:5)
+                    }
+                    Stepper("Consecutive matched sessions required: \(consecutive)",value:$consecutive,in:1...10)
+                    Toggle("Set review date",isOn:$hasReviewDate)
+                    if hasReviewDate { DatePicker("Review date",selection:$reviewDate,displayedComponents:.date) }
+                    TextField("Optional facilitator notes / real-world objective",text:$notes)
+                    HStack {
+                        Button("Cancel") { adding = false }
+                        Spacer()
+                        Button("Save Goal") {
+                            guard let base = selectedBaseline,canSave else { return }
+                            let goal = PlayerGoal(title:String(title.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120)),metric:metric,baselineID:base.id,target:target,consecutive:consecutive,reviewDate:hasReviewDate ? reviewDate : nil,notes:String(notes.prefix(1000)))
+                            if onSave(goal) { adding = false; reset() }
+                        }.buttonStyle(.borderedProminent).disabled(!canSave)
+                    }
+                }.padding(12).background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:8))
+            }
+            Toggle("Show archived goals",isOn:$showArchived)
+            let goals = (player.goals ?? []).filter { showArchived || !$0.archived }
+            if goals.isEmpty { Text("No goals yet.").foregroundStyle(.secondary) }
+            ForEach(goals) { goal in goalCard(goal) }
+            Text("Only later completed sessions with the same measurement revision, profile, declared device/model, hand and playing-area dimensions count. Missing measurements break a qualifying streak. Review actual comfort, assistance and functional transfer separately.").font(.caption).foregroundStyle(.secondary)
+        }.padding(.vertical,8)
     }
 }
 
@@ -2099,7 +2322,7 @@ private struct DeviceComparisonPanel: View {
 }
 
 private enum CustomGameTab: String, CaseIterable, Identifiable {
-    case player = "Player", session = "Session", gameplay = "Gameplay", history = "History", setups = "Saved Setups"
+    case player = "Player", session = "Session", gameplay = "Gameplay", history = "History", goals = "Goals", setups = "Saved Setups"
     var id: String { rawValue }
 }
 
@@ -2122,6 +2345,64 @@ private struct CustomGameSettings: View {
     @State private var playerStatus = ""
     @State private var playerName = ""
     private var availableTabs: [CustomGameTab] { rules.adapted ? CustomGameTab.allCases : [.gameplay,.setups] }
+    // Always derive a visible panel from the current experience, even during SwiftUI
+    // binding updates or loading a saved setup with a different profile.
+    private var visibleTab: CustomGameTab { availableTabs.contains(tab) ? tab : .gameplay }
+    private func selectProfile(_ profile: PlayProfile) {
+        guard profile != rules.playProfile else { return }
+        var next = GameRules.startingRules(for:profile)
+        if profile != .arcade { next.inputDevice = rules.inputDevice }
+        tab = profile == .arcade ? .gameplay : .player
+        presetName = ""
+        presetMessage = ""
+        if profile == .arcade { trackSession = false }
+        rules = next
+    }
+    private func restoreGameDefaults() {
+        let profile = rules.playProfile
+        var next = GameRules.startingRules(for:profile)
+        if profile != .arcade { next.inputDevice = rules.inputDevice }
+        rules = next
+        mode = .modern
+        difficulty = .veteran
+        presetName = ""
+        presetMessage = "Game defaults restored."
+    }
+    private var profileSelector: some View {
+        HStack(spacing:6) {
+            Text("Experience").font(.subheadline.weight(.medium))
+            ForEach(PlayProfile.allCases) { profile in
+                Button { selectProfile(profile) } label: {
+                    Text(profile.rawValue)
+                        .font(.system(size:13,weight:rules.playProfile == profile ? .semibold : .regular))
+                        .frame(maxWidth:.infinity)
+                        .padding(.vertical,8)
+                        .background(rules.playProfile == profile ? Color.cyan.opacity(0.24) : Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:6))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                 .accessibilityAddTraits(rules.playProfile == profile ? .isSelected : [])
+            }
+        }
+    }
+    private var tabSelector: some View {
+        HStack(spacing:6) {
+            ForEach(availableTabs) { item in
+                Button { tab = item } label: {
+                    VStack(spacing:4) {
+                        Text(item.rawValue)
+                            .font(.system(size:13,weight:visibleTab == item ? .semibold : .regular))
+                            .lineLimit(1)
+                        Capsule().fill(visibleTab == item ? Color.cyan : Color.clear).frame(height:2)
+                    }
+                    .frame(maxWidth:.infinity)
+                    .padding(.vertical,7)
+                    .background(visibleTab == item ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                 .accessibilityAddTraits(visibleTab == item ? .isSelected : [])
+            }
+        }
+    }
     private var missingDevice: Bool { rules.adapted && trackSession && player != nil && purpose.fixedProtocol && rules.inputDevice == .unspecified }
     private var missingPlayer: Bool { rules.adapted && trackSession && player == nil }
     var onCancel: () -> Void
@@ -2178,7 +2459,9 @@ private struct CustomGameSettings: View {
                         Menu("Load Saved Setup") {
                             ForEach(presets) { preset in
                                 Button(preset.name) {
+                                    tab = .setups
                                     rules=preset.rules;mode=preset.mode;difficulty=preset.difficulty
+                                    if !preset.rules.adapted { trackSession = false }
                                     presetName=preset.name
                                     presetMessage="Loaded “\(preset.name)” — choose Apply & Start to play"
                                 }
@@ -2210,9 +2493,9 @@ private struct CustomGameSettings: View {
     private var playerPanel: some View {
         ScrollView {
             Form {
-                Section(tab == .history ? "Player history & progress" : "Player profile") {
+                Section(visibleTab == .goals ? "Individual goals" : visibleTab == .history ? "Player history & progress" : "Player profile") {
                     PlayerProfilePanel(rules:$rules,mode:$mode,selection:$player,activePlayer:activePlayer,
-                                       showHistory:tab == .history,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
+                                       showHistory:visibleTab == .history,showGoals:visibleTab == .goals,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
                                        playerStatus:$playerStatus,playerName:$playerName)
                 }
             }.formStyle(.grouped).padding(.horizontal,8)
@@ -2378,52 +2661,30 @@ private struct CustomGameSettings: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Restore Game Defaults") {
-                        let profile = rules.playProfile
-                        let device = rules.inputDevice
-                        rules=GameRules.startingRules(for:profile)
-                        if profile != .arcade { rules.inputDevice = device }
-                        mode = .modern;difficulty = .veteran
-                        presetName="";presetMessage="\(profile.rawValue) defaults loaded"
-                    }
+                    Button("Restore Game Defaults",action:restoreGameDefaults)
                 }
-                Picker("Experience",selection:Binding(get:{rules.playProfile},set:{ profile in
-                    guard profile != rules.playProfile else { return }
-                    let device = rules.inputDevice
-                    rules=GameRules.startingRules(for:profile)
-                    if profile != .arcade { rules.inputDevice = device }
-                    presetName=""
-                    presetMessage="\(profile.rawValue) defaults loaded"
-                    tab = profile == .arcade ? .gameplay : .player
-                })) {
-                    ForEach(PlayProfile.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented)
+                profileSelector
                 Text(rules.adapted ? "Player records are optional. Suggestions are adjustable, not clinical prescriptions." : "Original Arcade rules and scoring. No player tracking.")
                     .font(.caption).foregroundStyle(.secondary)
-                HStack(spacing:6) {
-                    ForEach(availableTabs) { item in
-                        Button {
-                            tab = item
-                        } label: {
-                            Text(item.rawValue).font(.system(size:13,weight:tab == item ? .semibold : .regular))
-                                .frame(maxWidth:.infinity).padding(.vertical,8)
-                                .background(tab == item ? Color.cyan.opacity(0.19) : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius:6))
-                        }.buttonStyle(.plain)
-                    }
-                }
+                tabSelector
             }.padding(18)
             Divider()
             ZStack {
+                // Keep the player editor mounted across adaptive tabs so unsaved edits
+                // and the footer's save action continue to work.
                 if rules.adapted {
+                    let showingPlayer = visibleTab == .player || visibleTab == .history || visibleTab == .goals
                     playerPanel
-                        .opacity(tab == .player || tab == .history ? 1 : 0)
-                        .allowsHitTesting(tab == .player || tab == .history)
-                        .accessibilityHidden(tab != .player && tab != .history)
+                        .opacity(showingPlayer ? 1 : 0)
+                        .allowsHitTesting(showingPlayer)
+                        .accessibilityHidden(!showingPlayer)
                 }
-                if rules.adapted && tab == .session { sessionPanel }
-                if tab == .gameplay { gameplayPanel }
-                if tab == .setups { setupsPanel }
+                switch visibleTab {
+                case .gameplay: gameplayPanel
+                case .setups: setupsPanel
+                case .session: sessionPanel
+                case .player,.history,.goals: EmptyView()
+                }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
             Divider()
             VStack(alignment:.leading,spacing:8) {
@@ -2458,7 +2719,8 @@ private struct CustomGameSettings: View {
         .frame(width:820,height:740)
         .onAppear { presets=BarragePresetStore.all(); tab = rules.adapted ? .player : .gameplay }
         .onChange(of:rules.playProfile) { profile in
-            if profile == .arcade && !availableTabs.contains(tab) { tab = .gameplay }
+            if !availableTabs.contains(tab) { tab = .gameplay }
+            if profile == .arcade { trackSession = false }
         }
         .onChange(of:player) { id in if id == nil { trackSession = false } }
     }
@@ -2490,8 +2752,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15h")
-                                .help("Source build identifier: v2026.12.15h")
+                            Text("v2026.12.15j")
+                                .help("Source build identifier: v2026.12.15j")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
