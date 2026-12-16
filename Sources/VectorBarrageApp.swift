@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15f"
+    var build = "2026.12.15g"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -1613,9 +1613,22 @@ private struct PlayerProfilePanel: View {
     @State private var profiles: [LocalPlayerProfile] = []
     @Binding var selection: UUID?
     var activePlayer: UUID?
+    var showHistory: Bool
+    @Binding var saveRequest: Int
+    @Binding var saveEnabled: Bool
+    @Binding var playerStatus: String
+    @Binding var playerName: String
     @State private var draft = LocalPlayerProfile()
     @State private var status = ""
     @State private var canWrite = false
+    @State private var needsExpanded = false
+    @State private var hasLoaded = false
+    private var canSave: Bool { canWrite && !cleanName.isEmpty }
+    private func publishPlayerState() {
+        saveEnabled = canSave
+        playerStatus = status
+        playerName = cleanName
+    }
     @State private var confirmDelete = false
 
     private var cleanName: String { draft.name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1627,7 +1640,11 @@ private struct PlayerProfilePanel: View {
         do {
             profiles = try LocalPlayerStore.load().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             canWrite = true
-            if let id = selection { draft = profiles.first(where: { $0.id == id }) ?? LocalPlayerProfile(); if draft.id != id { selection = nil } }
+            if let id = selection {
+                draft = profiles.first(where: { $0.id == id }) ?? LocalPlayerProfile()
+                if draft.id != id { selection = nil }
+                else if rules.inputDevice == .unspecified { rules.inputDevice = draft.preferredDevice }
+            }
             status = ""
         } catch {
             canWrite = false
@@ -1699,9 +1716,14 @@ private struct PlayerProfilePanel: View {
                 Button("Reload", action: reload)
             }
             .onChange(of: selection) { id in
-                if let p = profiles.first(where: { $0.id == id }) { draft = p }
-                else { draft = LocalPlayerProfile() }
+                if let p = profiles.first(where: { $0.id == id }) {
+                    if draft.id != p.id {
+                        draft = p
+                        rules.inputDevice = p.preferredDevice
+                    }
+                } else if id == nil { draft = LocalPlayerProfile() }
             }
+            if !showHistory {
             TextField("Name, nickname or patient identifier", text: $draft.name)
                 .textFieldStyle(.roundedBorder)
             Picker("Age group (optional)", selection: $draft.age) {
@@ -1711,13 +1733,18 @@ private struct PlayerProfilePanel: View {
             Picker("Preferred input device", selection: $draft.preferredDevice) {
                 ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
             }
-            DisclosureGroup("Optional conditions and access needs (\(draft.needs.count) selected)") {
-                ForEach(PlayerNeed.allCases) { need in
-                    Toggle(need.rawValue, isOn: Binding(get: { draft.needs.contains(need) },
-                        set: { enabled in
-                            if enabled { draft.needs.insert(need) } else { draft.needs.remove(need) }
-                        }))
-                }
+            .onChange(of:draft.preferredDevice) { device in
+                if rules.inputDevice == .unspecified { rules.inputDevice = device }
+            }
+            DisclosureGroup("Optional conditions and access needs (\(draft.needs.count) selected)",isExpanded:$needsExpanded) {
+                LazyVGrid(columns:[GridItem(.flexible(),alignment:.leading),GridItem(.flexible(),alignment:.leading)],alignment:.leading,spacing:9) {
+                    ForEach(PlayerNeed.allCases) { need in
+                        Toggle(need.rawValue, isOn: Binding(get: { draft.needs.contains(need) },
+                            set: { enabled in
+                                if enabled { draft.needs.insert(need) } else { draft.needs.remove(need) }
+                            })).toggleStyle(.checkbox)
+                    }
+                }.padding(.vertical,6)
             }
             ForEach(PlayerNeed.allCases.filter { draft.needs.contains($0) }) { need in
                 Text(need.guidance).font(.caption).foregroundStyle(.secondary)
@@ -1736,10 +1763,11 @@ private struct PlayerProfilePanel: View {
                 }.disabled(draft.savedRules == nil)
             }
             HStack {
-                Button("Save Player", action: persist).disabled(!canWrite || cleanName.isEmpty)
                 Button("Delete Player", role: .destructive) { confirmDelete = true }
                     .disabled(!canWrite || selection == nil || selection == activePlayer)
             }
+            Text("Use Save Player in the footer to save your profile and the current game settings without starting a game.").font(.caption).foregroundStyle(.secondary)
+            } else {
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 DisclosureGroup("Session history (\(saved.sessions?.count ?? 0))") {
                     ForEach((saved.sessions ?? []).sorted { $0.started > $1.started }) { record in
@@ -1781,11 +1809,17 @@ private struct PlayerProfilePanel: View {
                     } catch { status = error.localizedDescription }
                 })
             }
+            if selection == nil { Text("Select a saved player to see session history and progress.").foregroundStyle(.secondary) }
+            }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. Session history is local and opt-in; clinical reports are not yet implemented. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .onAppear(perform: reload)
+        .onAppear { if !hasLoaded { reload(); hasLoaded = true }; publishPlayerState() }
+        .onChange(of:saveRequest) { _ in if rules.adapted { persist(); publishPlayerState() } }
+        .onChange(of:canSave) { _ in publishPlayerState() }
+        .onChange(of:cleanName) { _ in publishPlayerState() }
+        .onChange(of:status) { _ in publishPlayerState() }
         .confirmationDialog("Delete this local player profile?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: remove)
             Button("Cancel", role: .cancel) {}
@@ -1899,6 +1933,11 @@ private struct DeviceComparisonPanel: View {
     }
 }
 
+private enum CustomGameTab: String, CaseIterable, Identifiable {
+    case player = "Player", session = "Session", gameplay = "Gameplay", history = "History", setups = "Saved Setups"
+    var id: String { rawValue }
+}
+
 private struct CustomGameSettings: View {
     @Binding var rules: GameRules
     @Binding var mode: VisualMode
@@ -1912,6 +1951,14 @@ private struct CustomGameSettings: View {
     @State private var presetName = ""
     @State private var presets: [BarragePreset] = []
     @State private var presetMessage = ""
+    @State private var tab: CustomGameTab = .gameplay
+    @State private var saveRequest = 0
+    @State private var saveEnabled = false
+    @State private var playerStatus = ""
+    @State private var playerName = ""
+    private var availableTabs: [CustomGameTab] { rules.adapted ? CustomGameTab.allCases : [.gameplay,.setups] }
+    private var missingDevice: Bool { rules.adapted && trackSession && player != nil && purpose.fixedProtocol && rules.inputDevice == .unspecified }
+    private var missingPlayer: Bool { rules.adapted && trackSession && player == nil }
     var onCancel: () -> Void
     var onApply: () -> Void
     private func counter(_ title:String,_ value:Binding<Int>,range:ClosedRange<Int>,step:Int=1) -> some View {
@@ -1929,22 +1976,8 @@ private struct CustomGameSettings: View {
                    in:Double(range.lowerBound)...Double(range.upperBound),step:Double(step))
         }
     }
-    var body: some View {
-        VStack(alignment:.leading,spacing:0) {
-            HStack {
-                VStack(alignment:.leading,spacing:4) {
-                    Text("CUSTOM GAME").font(.system(.title2,design:.monospaced).bold())
-                    Text("Configure a new battle • Changes apply when you start")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Restore Defaults") {
-                    let profile = rules.playProfile
-                    rules=GameRules.startingRules(for:profile);mode = .modern;difficulty = .veteran
-                    presetName="";presetMessage="\(profile.rawValue) defaults loaded"
-                }
-            }.padding(20)
-            Divider()
+    private var setupsPanel: some View {
+        VStack(alignment:.leading,spacing:12) {
             VStack(alignment:.leading,spacing:8) {
                 HStack(spacing:10) {
                     Text("SAVED CUSTOM SETUPS")
@@ -2004,30 +2037,31 @@ private struct CustomGameSettings: View {
                 }
             }
             .padding(.horizontal,20).padding(.vertical,12)
-            .background(Color(white:0.13))
-            Divider()
-            ScrollView {
-                Form {
-                    Section("Play Profile") {
-                        Picker("Experience",selection:Binding(get:{rules.playProfile},set:{ profile in
-                            guard profile != rules.playProfile else { return }
-                            rules=GameRules.startingRules(for:profile)
-                            presetName=""
-                            presetMessage="\(profile.rawValue) defaults loaded"
-                        })) {
-                            ForEach(PlayProfile.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.segmented)
-                        if rules.playProfile == .arcade {
-                            Text("Original Arcade rules and scoring. No player tracking is enabled.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Text("Accessibility starting configuration; not a clinical prescription. Named local players are optional.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+
+
+            Spacer()
+        }
+    }
+    private var playerPanel: some View {
+        ScrollView {
+            Form {
+                Section(tab == .history ? "Player history & progress" : "Player profile") {
+                    PlayerProfilePanel(rules:$rules,mode:$mode,selection:$player,activePlayer:activePlayer,
+                                       showHistory:tab == .history,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
+                                       playerStatus:$playerStatus,playerName:$playerName)
+                }
+            }.formStyle(.grouped).padding(.horizontal,8)
+        }
+    }
+    private var sessionPanel: some View {
+        ScrollView {
+            Form {
+                Section("Recording & purpose") {
+                    Text(player == nil ? "No saved player selected. Save a player first to record sessions." : "Selected player: " + playerName)
+                        .font(.caption).foregroundStyle(.secondary)
+                    if player == nil {
+                        Button("Go to Player") { tab = .player }
                     }
-                    if rules.playProfile != .arcade {
-                        Section("Local Player") {
-                            PlayerProfilePanel(rules: $rules, mode: $mode, selection: $player, activePlayer: activePlayer)
                             Toggle("Record this player's session locally",isOn:$trackSession).disabled(player == nil)
                             if trackSession && player != nil {
                                 Picker("Session purpose",selection:$purpose) {
@@ -2042,7 +2076,29 @@ private struct CustomGameSettings: View {
                                 }
                                 Text("Select the actual input device below. Confirm recording, then Apply & Start. End Session saves the record; resumed battles are not tracked.").font(.caption).foregroundStyle(.secondary)
                             }
+
+                }
+                        Section("Input Device & Assistance") {
+                            Picker("Actual input device",selection:$rules.inputDevice) {
+                                ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Text(rules.inputDevice.guidance).font(.caption).foregroundStyle(.secondary)
+                            Toggle("Automatic battery selection",isOn:$rules.automaticBattery)
+                            Toggle("Single-click firing (disable held repeat)",isOn:$rules.singleClickFire)
+                            if rules.inputDevice == .keyboard {
+                                counter("Keyboard cursor step (%)",$rules.keyboardCursorStep,range:1...10)
+                            }
+                            Text("Device selection is saved with the setup and battle. Selecting a device does not automatically connect hardware.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
+
+            }.formStyle(.grouped).padding(.horizontal,8)
+        }
+    }
+    private var gameplayPanel: some View {
+        ScrollView {
+            Form {
+                if rules.adapted {
                         Section("Adaptive Gameplay") {
                             Toggle("Protect cities from destruction",isOn:$rules.protectedCities)
                             Toggle("Unlimited regular interceptors",isOn:$rules.unlimitedAmmo)
@@ -2060,20 +2116,8 @@ private struct CustomGameSettings: View {
                             Toggle("Suppress screen flashes, shake and alert blinking",isOn:$rules.steadyEffects)
                             Text("Moving targets and local animated effects remain visible. This setting is not a guarantee of photosensitivity safety.").font(.caption).foregroundStyle(.secondary)
                         }
-                        Section("Input Device & Assistance") {
-                            Picker("Actual input device",selection:$rules.inputDevice) {
-                                ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
-                            }
-                            Text(rules.inputDevice.guidance).font(.caption).foregroundStyle(.secondary)
-                            Toggle("Automatic battery selection",isOn:$rules.automaticBattery)
-                            Toggle("Single-click firing (disable held repeat)",isOn:$rules.singleClickFire)
-                            if rules.inputDevice == .keyboard {
-                                counter("Keyboard cursor step (%)",$rules.keyboardCursorStep,range:1...10)
-                            }
-                            Text("Device selection is saved with the setup and battle. Selecting a device does not automatically connect hardware.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
+
+                }
                     Section("Starting Conditions") {
                         Picker("Difficulty",selection:$difficulty) {
                             ForEach(Difficulty.allCases) { Text($0.rawValue).tag($0) }
@@ -2155,22 +2199,103 @@ private struct CustomGameSettings: View {
                         Toggle("Arcade sound effects",isOn:$rules.soundEnabled)
                         Toggle("Reduce bright flashes and screen shake",isOn:$rules.reducedFlash)
                     }
+
+            }.formStyle(.grouped).padding(.horizontal,8)
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            VStack(alignment:.leading,spacing:10) {
+                HStack {
+                    VStack(alignment:.leading,spacing:3) {
+                        Text("CUSTOM GAME").font(.system(.title2,design:.monospaced).bold())
+                        Text("Choose an experience, configure play, and save independently of starting a game.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Restore Game Defaults") {
+                        let profile = rules.playProfile
+                        let device = rules.inputDevice
+                        rules=GameRules.startingRules(for:profile)
+                        if profile != .arcade { rules.inputDevice = device }
+                        mode = .modern;difficulty = .veteran
+                        presetName="";presetMessage="\(profile.rawValue) defaults loaded"
+                    }
                 }
-                .formStyle(.grouped)
-                .padding(.horizontal,8)
-            }
-            Divider()
-            HStack {
-                Text("Settings are saved with the battle. Existing saved games remain independent.")
+                Picker("Experience",selection:Binding(get:{rules.playProfile},set:{ profile in
+                    guard profile != rules.playProfile else { return }
+                    let device = rules.inputDevice
+                    rules=GameRules.startingRules(for:profile)
+                    if profile != .arcade { rules.inputDevice = device }
+                    presetName=""
+                    presetMessage="\(profile.rawValue) defaults loaded"
+                    tab = profile == .arcade ? .gameplay : .player
+                })) {
+                    ForEach(PlayProfile.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+                Text(rules.adapted ? "Player records are optional. Suggestions are adjustable, not clinical prescriptions." : "Original Arcade rules and scoring. No player tracking.")
                     .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel",action:onCancel)
-                Button("Apply & Start",action:onApply).buttonStyle(.borderedProminent)
-                    .disabled(rules.adapted && trackSession && player != nil && purpose.fixedProtocol && rules.inputDevice == .unspecified)
+                HStack(spacing:6) {
+                    ForEach(availableTabs) { item in
+                        Button {
+                            tab = item
+                        } label: {
+                            Text(item.rawValue).font(.system(size:13,weight:tab == item ? .semibold : .regular))
+                                .frame(maxWidth:.infinity).padding(.vertical,8)
+                                .background(tab == item ? Color.cyan.opacity(0.19) : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius:6))
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }.padding(18)
+            Divider()
+            ZStack {
+                if rules.adapted {
+                    playerPanel
+                        .opacity(tab == .player || tab == .history ? 1 : 0)
+                        .allowsHitTesting(tab == .player || tab == .history)
+                        .accessibilityHidden(tab != .player && tab != .history)
+                }
+                if rules.adapted && tab == .session { sessionPanel }
+                if tab == .gameplay { gameplayPanel }
+                if tab == .setups { setupsPanel }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            Divider()
+            VStack(alignment:.leading,spacing:8) {
+                if missingDevice {
+                    HStack {
+                        Text("Choose an actual input device before starting a fixed measurement.").foregroundStyle(.orange)
+                        Button("Go to Session") { tab = .session }
+                    }.font(.caption)
+                } else if missingPlayer {
+                    Text("Save or select a player, or turn off session recording.").font(.caption).foregroundStyle(.orange)
+                } else if rules.adapted {
+                    Text(playerStatus.isEmpty ? (player == nil ? "Save a named player to record progress, or play without tracking." : "Player: " + playerName + " • Actual device: " + rules.inputDevice.rawValue) : playerStatus)
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Existing saved games remain independent.").font(.caption).foregroundStyle(.secondary)
+                }
+                if !presetMessage.isEmpty { Text(presetMessage).font(.caption).foregroundStyle(.cyan) }
+                HStack {
+                    if rules.adapted {
+                        Button("Save Player") { saveRequest += 1 }
+                            .disabled(!saveEnabled)
+                            .help(saveEnabled ? "Save the player and current game configuration without starting play." : "Enter a player name and ensure local Keychain access is available.")
+                    }
+                    Button("Save Game Setup…") { tab = .setups }
+                    Spacer()
+                    Button("Close",action:onCancel)
+                    Button("Apply & Start",action:onApply).buttonStyle(.borderedProminent)
+                        .disabled(missingDevice || missingPlayer)
+                }
             }.padding(16)
         }
-        .frame(width:680,height:740)
-        .onAppear { presets=BarragePresetStore.all() }
+        .frame(width:820,height:740)
+        .onAppear { presets=BarragePresetStore.all(); tab = rules.adapted ? .player : .gameplay }
+        .onChange(of:rules.playProfile) { profile in
+            if profile == .arcade && !availableTabs.contains(tab) { tab = .gameplay }
+        }
+        .onChange(of:player) { id in if id == nil { trackSession = false } }
     }
 }
 
@@ -2200,8 +2325,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15f")
-                                .help("Source build identifier: v2026.12.15f")
+                            Text("v2026.12.15g")
+                                .help("Source build identifier: v2026.12.15g")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
