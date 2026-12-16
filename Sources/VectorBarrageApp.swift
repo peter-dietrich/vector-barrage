@@ -174,7 +174,7 @@ private enum TargetZone: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-private struct GameRules: Codable {
+private struct GameRules: Codable, Equatable {
     var protectedCities = false
     var unlimitedAmmo = false
     var singleTarget = false
@@ -446,8 +446,130 @@ private enum VisualMode: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
 }
 
+private enum SessionPurpose: String, Codable, CaseIterable, Identifiable {
+    case free = "Free Play", guided = "Guided Practice", device = "Device Evaluation (exploratory)"
+    var id: String { rawValue }
+}
+private struct RegionResult: Codable {
+    var presented = 0
+    var intercepted = 0
+    var missed = 0
+}
+private struct PlayerSession: Codable, Identifiable {
+    var id = UUID()
+    var started = Date()
+    var ended: Date? = nil
+    var endReason = ""
+    var purpose: SessionPurpose
+    var rules: GameRules
+    var difficulty: Difficulty
+    var graphics: VisualMode
+    var deviceModel: String
+    var inputHand: String
+    var build = "2026.12.15d"
+    var seconds = 0.0
+    var lastWave = 1
+    var shots = 0
+    var correctedShots = 0
+    var correctedHits = 0
+    var uncorrectedHits = 0
+    var correctedMisses = 0
+    var uncorrectedMisses = 0
+    var rawDistanceSum = 0.0
+    var rawDistanceCount = 0
+    var responseSum = 0.0
+    var responseCount = 0
+    var regions = Array(repeating: RegionResult(), count: 3)
+    var nuclearInterceptions = 0
+    var changedSettings = false
+    var pointerShots = 0
+    var keyboardShots = 0
+    var notes = ""
+    var resolved: Int { correctedHits + uncorrectedHits + correctedMisses + uncorrectedMisses }
+    var hitCount: Int { correctedHits + uncorrectedHits }
+    var unresolved: Int { max(0, shots - resolved) }
+    var accuracyText: String { resolved == 0 ? "—" : String(format:"%.0f%%",Double(hitCount)*100/Double(resolved)) }
+}
+private struct TargetObservation {
+    var presentedAt: Double
+    var region: Int
+    var responded = false
+}
 @MainActor
 private final class BarrageGame: ObservableObject {
+    var selectedPlayer: UUID?
+    var sessionPurpose: SessionPurpose = .free
+    var sessionDeviceModel = ""
+    var sessionInputHand = "Not specified"
+    @Published private(set) var recordingPlayer: UUID?
+    @Published private(set) var recording = false
+    private var session: PlayerSession?
+    private var shotCorrections: [UUID: Bool] = [:]
+    private var targetObservations: [UUID: TargetObservation] = [:]
+    private func inspectSessionSettings() {
+        guard let current = session, current.ended == nil else { return }
+        if current.rules != rules || current.difficulty != difficulty || current.graphics != mode {
+            session?.changedSettings = true
+        }
+    }
+    private func registerTarget(_ missile: Hostile) {
+        guard recording, session?.ended == nil else { return }
+        let region = min(2,max(0,Int(missile.origin.x*3)))
+        targetObservations[missile.id] = TargetObservation(presentedAt:gameSeconds,region:region)
+        session?.regions[region].presented += 1
+    }
+    private func resolveTarget(_ id: UUID, intercepted: Bool, nuclear: Bool = false) {
+        guard session?.ended == nil, let observation = targetObservations.removeValue(forKey:id) else { return }
+        if intercepted { session?.regions[observation.region].intercepted += 1 }
+        else { session?.regions[observation.region].missed += 1 }
+        if nuclear { session?.nuclearInterceptions += 1 }
+    }
+    private func resolveShot(_ id: UUID, hit: Bool) {
+        guard session?.ended == nil, let corrected = shotCorrections.removeValue(forKey:id) else { return }
+        if corrected {
+            if hit { session?.correctedHits += 1 } else { session?.correctedMisses += 1 }
+        } else {
+            if hit { session?.uncorrectedHits += 1 } else { session?.uncorrectedMisses += 1 }
+        }
+    }
+    @discardableResult
+    func finishSession(_ reason: String) -> Bool {
+        guard var current = session, let player = recordingPlayer else { return true }
+        if current.ended == nil {
+            inspectSessionSettings()
+            current = session ?? current
+            current.seconds = gameSeconds
+            current.lastWave = wave
+            current.ended = Date()
+            current.endReason = reason
+            session = current
+        }
+        do {
+            var players = try LocalPlayerStore.load()
+            guard let index = players.firstIndex(where: { $0.id == player }) else {
+                message = "SESSION NOT SAVED — PLAYER RECORD NOT FOUND"
+                return false
+            }
+            var history = players[index].sessions ?? []
+            if !history.contains(where: { $0.id == current.id }) { history.append(current) }
+            players[index].sessions = history
+            try LocalPlayerStore.save(players)
+            session = nil; recordingPlayer = nil; recording = false
+            shotCorrections = [:]; targetObservations = [:]
+            message = "SESSION SAVED LOCALLY"
+            return true
+        } catch {
+            message = "SESSION SAVE FAILED — RETRY END SESSION"
+            return false
+        }
+    }
+    func endRecordedPlay() {
+        guard recording else { return }
+        stopFiring()
+        running = false; paused = false; waiting = false
+        _ = finishSession("Ended by player or facilitator")
+    }
+
     @Published var hostiles: [Hostile] = []
     @Published var meteors: [Meteor] = []
     @Published var meteorBreakups: [MeteorBreakup] = []
@@ -492,6 +614,7 @@ private final class BarrageGame: ObservableObject {
               bursts[index].hostile == false, bursts[index].hitConfirmed != true else { return }
         bursts[index].hitConfirmed = true
         shotsHit += 1
+        resolveShot(burstID,hit:true)
     }
     @Published var assault = "WIDE FRONT"
     @Published var cities = Array(repeating: true, count: 6)
@@ -597,6 +720,7 @@ private final class BarrageGame: ObservableObject {
     var proximityPulseOn: Bool { rules.quietEffects || Int(gameSeconds*3).isMultiple(of:2) }
 
     func start() {
+        guard finishSession("New game started") else { return }
         recordToBeat=highScore
         hostiles = []; defenses = []; bursts = []; launches = []
         hitStreak = 0; battlePulse = 0; tripleBonus = nil; lastAlertTone = -100
@@ -616,6 +740,11 @@ private final class BarrageGame: ObservableObject {
         combo = 0; bestCombo = 0; totalIntercepts = 0; gameSeconds = 0
         shotsFired = 0; shotsHit = 0; shotsMissed = 0
         running = true; paused = false; gameOver = false; waiting = false
+        if rules.adapted, let player = selectedPlayer {
+            session = PlayerSession(purpose:sessionPurpose,rules:rules,difficulty:difficulty,graphics:mode,
+                                    deviceModel:sessionDeviceModel,inputHand:sessionInputHand)
+            recordingPlayer = player; recording = true
+        }
         nextWave()
     }
     private func nextWave() {
@@ -623,6 +752,7 @@ private final class BarrageGame: ObservableObject {
         if !isFirstWave {
             timeOfDay = (timeOfDay + rules.hoursPerWave).truncatingRemainder(dividingBy:24)
         }
+        shotCorrections = [:]; targetObservations = [:]
         hostiles = []; defenses = []; bursts = []; impacts = []; launches = []
         meteors=[];meteorBreakups=[];meteorFlash=0
         meteorQuota = (!rules.meteorEnabled || wave < rules.meteorFirstWave) ? 0 :
@@ -696,7 +826,7 @@ private final class BarrageGame: ObservableObject {
     }
     func trackFiring(at location: Point2) { aim=location }
     func stopFiring() { isFiringStream=false;repeatFireTime=0 }
-    func fire(_ location: Point2) {
+    func fire(_ location: Point2, keyboard: Bool = false) {
         guard running && !paused && !waiting else { return }
         if rules.playProfile != .arcade && rules.automaticBattery {
             let available = batteries.indices.filter { rules.freeAmmo || ammo[$0] > 0 }
@@ -715,6 +845,7 @@ private final class BarrageGame: ObservableObject {
         }
         var target = Point2(x: max(0.02,min(0.98,location.x)), y: max(0.03,min(0.81,location.y)))
         let launch = Point2(x: batteries[selected],y:ground)
+        var corrected = false
         if rules.adapted && rules.aimAssist > 0,
            let nearby = hostiles.min(by: { $0.point.distance(location) < $1.point.distance(location) }),
            nearby.point.distance(location) <= Double(rules.aimAssist)/100 {
@@ -722,10 +853,30 @@ private final class BarrageGame: ObservableObject {
             let flight = launch.distance(nearby.point)/(1.23*Double(max(1,rules.interceptorSpeed))/100)
             let lead = nearby.point.moved(to:nearby.target,amount:nearby.speed*flight)
             target = Point2(x:max(0.02,min(0.98,lead.x)),y:max(0.03,min(0.81,lead.y)))
+            corrected = true
         }
         if !rules.freeAmmo { ammo[selected] -= 1 }
         shotsFired += 1
-        defenses.append(Defense(origin:launch,point:launch,target:target))
+        let shot = Defense(origin:launch,point:launch,target:target)
+        defenses.append(shot)
+        if recording, session?.ended == nil {
+            inspectSessionSettings()
+            shotCorrections[shot.id] = corrected
+            session?.shots += 1
+            if corrected { session?.correctedShots += 1 }
+            if keyboard { session?.keyboardShots += 1 } else { session?.pointerShots += 1 }
+            if let nearest = hostiles.min(by: { $0.point.distance(location) < $1.point.distance(location) }) {
+                session?.rawDistanceSum += nearest.point.distance(location)
+                session?.rawDistanceCount += 1
+                // First fired shot in isolated single-target practice, not a measure of cognitive reaction time.
+                if rules.oneTarget, hostiles.count == 1, var observation = targetObservations[nearest.id], !observation.responded {
+                    session?.responseSum += max(0,gameSeconds-observation.presentedAt)
+                    session?.responseCount += 1
+                    observation.responded = true
+                    targetObservations[nearest.id] = observation
+                }
+            }
+        }
         launches.append(LaunchFX(point:launch))
         battlePulse = max(battlePulse,0.13)
         message = "INTERCEPTOR AWAY"
@@ -756,7 +907,7 @@ private final class BarrageGame: ObservableObject {
         case "n": launchNuclear()
         case "p": togglePause()
         case "r": start()
-        case " ": fire(aim)
+        case " ": fire(aim,keyboard:true)
         default: break
         }
     }
@@ -770,6 +921,7 @@ private final class BarrageGame: ObservableObject {
         }
         guard running && !paused && !waiting else { return }
         gameSeconds += dt
+        inspectSessionSettings()
         meteorFlash=max(0,meteorFlash-dt*2.6)
         for i in meteorBreakups.indices { meteorBreakups[i].age += dt }
         meteorBreakups.removeAll { $0.age > 1.7 }
@@ -821,6 +973,7 @@ private final class BarrageGame: ObservableObject {
                 $0.point.distance(shot.destination) < $1.point.distance(shot.destination)
             }.prefix(quota)
             let ids=Set(targets.map(\.id))
+            for id in ids { resolveTarget(id,intercepted:true,nuclear:true) }
             hostiles.removeAll { ids.contains($0.id) }
             score += quota*45
             totalIntercepts += quota
@@ -952,12 +1105,18 @@ private final class BarrageGame: ObservableObject {
         }
         let arriving = defenses.filter { $0.point.distance($0.target) < 0.00001 }
         for shot in arriving {
-            bursts.append(Burst(point:shot.target,maxRadius:0.108*Double(rules.explosionRadius)/100,hostile:false))
+            if let corrected = shotCorrections.removeValue(forKey:shot.id) {
+                let burst = Burst(point:shot.target,maxRadius:0.108*Double(rules.explosionRadius)/100,hostile:false)
+                shotCorrections[burst.id] = corrected
+                bursts.append(burst)
+            } else {
+                bursts.append(Burst(point:shot.target,maxRadius:0.108*Double(rules.explosionRadius)/100,hostile:false))
+            }
         }
         defenses.removeAll { $0.point.distance($0.target) < 0.00001 }
         for i in bursts.indices { bursts[i].age += dt }
         for burst in bursts where !burst.hostile && burst.age >= 1.05 {
-            if burst.hitConfirmed != true { shotsMissed += 1 }
+            if burst.hitConfirmed != true { shotsMissed += 1; resolveShot(burst.id,hit:false) }
         }
         bursts.removeAll { $0.age >= 1.05 }
         // Meteor armor: three DISTINCT interceptor blasts must connect.
@@ -1030,6 +1189,7 @@ private final class BarrageGame: ObservableObject {
             }) {
                 removed.insert(missile.id)
                 kills.append(missile)
+                resolveTarget(missile.id,intercepted:true)
                 confirmHit(for:bursts[index].id)
                 bursts[index].interceptionCount = (bursts[index].interceptionCount ?? 0) + 1
                 let count = bursts[index].interceptionCount ?? 0
@@ -1043,6 +1203,7 @@ private final class BarrageGame: ObservableObject {
                 bursts.append(Burst(point:missile.point,maxRadius:0.032,hostile:true))
             } else if missile.point.y >= ground-0.00001 {
                 removed.insert(missile.id)
+                resolveTarget(missile.id,intercepted:false)
                 if let hit = cityLocations.indices.min(by: {
                     abs(cityLocations[$0]-missile.target.x) < abs(cityLocations[$1]-missile.target.x)
                 }), abs(cityLocations[hit]-missile.target.x) < 0.09, cities[hit] {
@@ -1091,6 +1252,7 @@ private final class BarrageGame: ObservableObject {
         if alive == 0 {
             running = false; gameOver = true
             message = "GAME OVER — SCORE \(score)"
+            if recording { _ = finishSession("Game over") }
         } else if spawned >= quota && meteorSpawned >= meteorQuota && meteors.isEmpty && hostiles.isEmpty && fallingBombs.isEmpty && defenses.isEmpty && bomber == nil && atomicShots.isEmpty {
             waiting = true
             let bonus = alive*100 + ammo.reduce(0,+)*5 + bestCombo*20
@@ -1119,6 +1281,8 @@ private final class BarrageGame: ObservableObject {
         return true
     }
     func restore(_ b: SavedBattle) {
+        guard finishSession("Saved battle loaded") else { return }
+        selectedPlayer = nil
         rules=b.rules;mode=b.mode;difficulty=b.difficulty
         recordToBeat=highScore
         hostiles=b.hostiles;defenses=b.defenses;bursts=b.bursts
@@ -1206,11 +1370,13 @@ private final class BarrageGame: ObservableObject {
         let variance=min(0.43,0.10+Double(max(0,wave-1))*0.025)
         let progression=min(1.90,1.0+Double(max(0,wave-1))*0.045)
         let randomSpeed=predictable ? 1.0 : Double.random(in:(1.0-variance)...(1.0+variance))
-        hostiles.append(Hostile(origin:origin,point:origin,
+        let missile = Hostile(origin:origin,point:origin,
             target:Point2(x:cityLocations[i],y:ground),
             speed:min(0.32,0.084*progression*difficulty.multiplier*Double(rules.missileSpeed)/100*randomSpeed),
             splits:!rules.oneTarget && !predictable && !zoned && rules.mirvEnabled && wave >= 3 && (pattern == .mirv ? spawned.isMultiple(of:3) :
-                Int.random(in:0..<100) < min(28,6+wave*2))))
+                Int.random(in:0..<100) < min(28,6+wave*2)))
+        hostiles.append(missile)
+        registerTarget(missile)
     }
 }
 
@@ -1308,6 +1474,7 @@ private struct LocalPlayerProfile: Codable, Identifiable {
     var needs: Set<PlayerNeed> = []
     var preferredDevice: InputDevice = .unspecified
     var savedRules: GameRules? = nil
+    var sessions: [PlayerSession]? = nil
 }
 
 private enum LocalPlayerStore {
@@ -1353,7 +1520,8 @@ private struct PlayerProfilePanel: View {
     @Binding var rules: GameRules
     @Binding var mode: VisualMode
     @State private var profiles: [LocalPlayerProfile] = []
-    @State private var selection: UUID?
+    @Binding var selection: UUID?
+    var activePlayer: UUID?
     @State private var draft = LocalPlayerProfile()
     @State private var status = ""
     @State private var canWrite = false
@@ -1368,6 +1536,7 @@ private struct PlayerProfilePanel: View {
         do {
             profiles = try LocalPlayerStore.load().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             canWrite = true
+            if let id = selection { draft = profiles.first(where: { $0.id == id }) ?? LocalPlayerProfile(); if draft.id != id { selection = nil } }
             status = ""
         } catch {
             canWrite = false
@@ -1382,7 +1551,7 @@ private struct PlayerProfilePanel: View {
         do {
             // Re-read the current records so a failed read or another open window cannot erase other players.
             var updated = try LocalPlayerStore.load()
-            if let index = updated.firstIndex(where: { $0.id == p.id }) { updated[index] = p }
+            if let index = updated.firstIndex(where: { $0.id == p.id }) { p.sessions = updated[index].sessions; updated[index] = p }
             else { updated.append(p) }
             try LocalPlayerStore.save(updated)
             profiles = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1394,7 +1563,7 @@ private struct PlayerProfilePanel: View {
         }
     }
     private func remove() {
-        guard canWrite, let id = selection else { return }
+        guard canWrite, let id = selection, id != activePlayer else { return }
         do {
             let updated = try LocalPlayerStore.load().filter { $0.id != id }
             try LocalPlayerStore.save(updated)
@@ -1478,10 +1647,32 @@ private struct PlayerProfilePanel: View {
             HStack {
                 Button("Save Player", action: persist).disabled(!canWrite || cleanName.isEmpty)
                 Button("Delete Player", role: .destructive) { confirmDelete = true }
-                    .disabled(!canWrite || selection == nil)
+                    .disabled(!canWrite || selection == nil || selection == activePlayer)
+            }
+            if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
+                DisclosureGroup("Session history (\(saved.sessions?.count ?? 0))") {
+                    ForEach((saved.sessions ?? []).sorted { $0.started > $1.started }) { record in
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(record.started.formatted() + " • " + record.purpose.rawValue).font(.headline)
+                            Text("\(record.rules.inputDevice.rawValue) • \(record.deviceModel) • \(record.inputHand) • \(record.rules.playProfile.rawValue)")
+                            Text("Active play \(Int(record.seconds)) s • wave \(record.lastWave) • \(record.endReason)")
+                            Text("Shots: \(record.hitCount)/\(record.resolved) resolved hit (\(record.accuracyText)); \(record.unresolved) unresolved")
+                            Text("Aim corrected: \(record.correctedHits)/\(record.correctedHits+record.correctedMisses) resolved hit; no correction: \(record.uncorrectedHits)/\(record.uncorrectedHits+record.uncorrectedMisses)")
+                            Text("Pointer-triggered: \(record.pointerShots); keyboard-triggered: \(record.keyboardShots)")
+                            Text("Primary missiles by origin: " + zip(["Left","Center","Right"],record.regions).map { "\($0.0) \($0.1.intercepted)/\($0.1.intercepted+$0.1.missed) resolved (\($0.1.presented) shown)" }.joined(separator:" • "))
+                            if record.responseCount > 0 { Text(String(format:"Mean first-shot delay (single-target): %.2f s (n=%d)",record.responseSum/Double(record.responseCount),record.responseCount)) }
+                            if record.rawDistanceCount > 0 { Text(String(format:"Mean raw aim distance to nearest missile: %.1f%% normalized units (n=%d)",record.rawDistanceSum*100/Double(record.rawDistanceCount),record.rawDistanceCount)) }
+                            if record.nuclearInterceptions > 0 { Text("Nuclear interceptions included in regional outcomes: \(record.nuclearInterceptions)") }
+                            if record.changedSettings { Text("Settings changed during play — not directly comparable.").foregroundStyle(.orange) }
+                            Text("Start settings: speed \(record.rules.missileSpeed)%, density \(record.rules.waveSize)%, aim assist \(record.rules.aimAssist)%, auto battery \(record.rules.automaticBattery ? "on" : "off") • \(record.build)")
+                        }.font(.caption).padding(.vertical,5)
+                        Divider()
+                    }
+                    Text("Descriptive game observations only. No age norms, clinical conclusions or standardized device comparison yet.").font(.caption).foregroundStyle(.secondary)
+                }
             }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
-            Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. No session history or clinical reporting yet. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
+            Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. Session history is local and opt-in; clinical reports are not yet implemented. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onAppear(perform: reload)
@@ -1496,6 +1687,12 @@ private struct CustomGameSettings: View {
     @Binding var rules: GameRules
     @Binding var mode: VisualMode
     @Binding var difficulty: Difficulty
+    @Binding var player: UUID?
+    var activePlayer: UUID?
+    @Binding var trackSession: Bool
+    @Binding var purpose: SessionPurpose
+    @Binding var deviceModel: String
+    @Binding var inputHand: String
     @State private var presetName = ""
     @State private var presets: [BarragePreset] = []
     @State private var presetMessage = ""
@@ -1614,7 +1811,18 @@ private struct CustomGameSettings: View {
                     }
                     if rules.playProfile != .arcade {
                         Section("Local Player") {
-                            PlayerProfilePanel(rules: $rules, mode: $mode)
+                            PlayerProfilePanel(rules: $rules, mode: $mode, selection: $player, activePlayer: activePlayer)
+                            Toggle("Record this player's session locally",isOn:$trackSession).disabled(player == nil)
+                            if trackSession && player != nil {
+                                Picker("Session purpose",selection:$purpose) {
+                                    ForEach(SessionPurpose.allCases) { Text($0.rawValue).tag($0) }
+                                }
+                                TextField("Actual device model (optional)",text:$deviceModel)
+                                Picker("Input hand",selection:$inputHand) {
+                                    ForEach(["Not specified","Left","Right","Both","Alternative access"],id:\.self) { Text($0).tag($0) }
+                                }
+                                Text("Select the actual input device below. Confirm recording, then Apply & Start. End Session saves the record; resumed battles are not tracked.").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         Section("Adaptive Gameplay") {
                             Toggle("Protect cities from destruction",isOn:$rules.protectedCities)
@@ -1758,6 +1966,11 @@ private struct BarrageWindow: View {
     @State private var editRules = GameRules()
     @State private var editMode: VisualMode = .modern
     @State private var editDifficulty: Difficulty = .veteran
+    @State private var editPlayer: UUID?
+    @State private var editTracking = false
+    @State private var editPurpose: SessionPurpose = .free
+    @State private var editDeviceModel = ""
+    @State private var editInputHand = "Not specified"
     var body: some View {
         VStack(spacing:0) {
             VStack(spacing:10) {
@@ -1767,8 +1980,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15c")
-                                .help("Source build identifier: v2026.12.15c")
+                            Text("v2026.12.15d")
+                                .help("Source build identifier: v2026.12.15d")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
@@ -1779,7 +1992,14 @@ private struct BarrageWindow: View {
                     Spacer(minLength:14)
                     Button("Custom Game") {
                         editRules=game.rules;editMode=game.mode;editDifficulty=game.difficulty
+                        editPlayer=game.selectedPlayer;editTracking=false
+                        editPurpose=game.sessionPurpose;editDeviceModel=game.sessionDeviceModel;editInputHand=game.sessionInputHand
+                        if game.recording && !game.paused && game.running && !game.waiting { game.togglePause() }
                         showCustom=true
+                    }
+                    if game.recording {
+                        Button("End Session") { game.endRecordedPlay() }
+                            .help("Stop play and save local session observations")
                     }
                     Button("Save Game") {
                         if game.saveBattle() { saveNotice="Battle saved." }
@@ -1884,6 +2104,7 @@ private struct BarrageWindow: View {
             .background(Color(white:0.075))
         }
         .onReceive(clock) { game.tick($0) }
+        .onDisappear { if game.recording { _ = game.finishSession("Window closed") } }
         .onAppear {
             // Legacy scores were saved before initials existed.
             if game.hasUnclaimedHighScore {
@@ -1929,8 +2150,15 @@ private struct BarrageWindow: View {
         }
         .sheet(isPresented:$showCustom) {
             CustomGameSettings(rules:$editRules,mode:$editMode,difficulty:$editDifficulty,
+                               player:$editPlayer,activePlayer:game.recordingPlayer,trackSession:$editTracking,
+                               purpose:$editPurpose,deviceModel:$editDeviceModel,inputHand:$editInputHand,
                                onCancel:{showCustom=false},
                                onApply:{
+                                   guard game.finishSession("Custom game applied") else { showCustom=false;return }
+                                   game.selectedPlayer = editRules.adapted && editTracking ? editPlayer : nil
+                                   game.sessionPurpose = editPurpose
+                                   game.sessionDeviceModel = String(editDeviceModel.prefix(120))
+                                   game.sessionInputHand = editInputHand
                                    game.rules=editRules
                                    game.mode=editMode
                                    game.difficulty=editDifficulty
