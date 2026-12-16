@@ -448,7 +448,30 @@ private enum VisualMode: String, CaseIterable, Identifiable, Codable {
 
 private enum SessionPurpose: String, Codable, CaseIterable, Identifiable {
     case free = "Free Play", guided = "Guided Practice", device = "Device Evaluation (exploratory)"
+    case measurement = "Fixed Measurement"
     var id: String { rawValue }
+    var fixedProtocol: Bool { self == .measurement || self == .device }
+    var displayName: String { self == .device ? "Input Device Evaluation" : rawValue }
+}
+private enum MeasurementProtocol {
+    static let identifier = "Barrage-Balanced12-v1"
+    // Two targets per city, four presentations per region, identical order on every run.
+    static let cities = [0, 2, 4, 1, 3, 5, 4, 0, 2, 5, 1, 3]
+    static func rules(profile: PlayProfile, device: InputDevice) -> GameRules {
+        var r = GameRules.startingRules(for:profile)
+        r.inputDevice = device
+        r.startingWave = 1
+        r.protectedCities = true; r.unlimitedAmmo = true; r.singleTarget = true
+        r.singleClickFire = true; r.automaticBattery = true
+        r.predictableTargets = true; r.targetZone = .all
+        r.missileSpeed = 70; r.missileSpawnRate = 100
+        r.interceptorSpeed = 100; r.explosionRadius = 125; r.targetSize = 175
+        r.aimAssist = 0; r.keyboardCursorStep = 4
+        r.mirvEnabled = false; r.meteorEnabled = false; r.bomberEnabled = false
+        r.nuclearEnabled = false; r.steadyEffects = true; r.soundEnabled = false
+        r.sceneryEnabled = false; r.randomStartHour = false
+        return r
+    }
 }
 private struct RegionResult: Codable {
     var presented = 0
@@ -466,7 +489,13 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15d"
+    var build = "2026.12.15e"
+    var protocolID: String? = nil
+    var protocolCompleted: Bool? = nil
+    var viewportWidth: Int? = nil
+    var viewportHeight: Int? = nil
+    var viewportChanged: Bool? = nil
+    var pauseCount: Int? = nil
     var seconds = 0.0
     var lastWave = 1
     var shots = 0
@@ -489,6 +518,19 @@ private struct PlayerSession: Codable, Identifiable {
     var hitCount: Int { correctedHits + uncorrectedHits }
     var unresolved: Int { max(0, shots - resolved) }
     var accuracyText: String { resolved == 0 ? "—" : String(format:"%.0f%%",Double(hitCount)*100/Double(resolved)) }
+    var targetsPresented: Int { regions.reduce(0) { $0 + $1.presented } }
+    var targetsHit: Int { regions.reduce(0) { $0 + $1.intercepted } }
+    var targetsResolved: Int { regions.reduce(0) { $0 + $1.intercepted + $1.missed } }
+    var comparable: Bool {
+        protocolID == MeasurementProtocol.identifier && protocolCompleted == true &&
+        !changedSettings && viewportChanged != true && (viewportWidth ?? 0) > 0 && (viewportHeight ?? 0) > 0 &&
+        targetsResolved == MeasurementProtocol.cities.count && rules.inputDevice != .unspecified
+    }
+    var viewportLabel: String { "\(viewportWidth ?? 0) × \(viewportHeight ?? 0) pt" }
+    var deviceLabel: String {
+        let model = deviceModel.trimmingCharacters(in:.whitespacesAndNewlines)
+        return rules.inputDevice.rawValue + (model.isEmpty ? "" : " / " + model) + " / " + inputHand
+    }
 }
 private struct TargetObservation {
     var presentedAt: Double
@@ -504,6 +546,16 @@ private final class BarrageGame: ObservableObject {
     @Published private(set) var recordingPlayer: UUID?
     @Published private(set) var recording = false
     private var session: PlayerSession?
+    private var viewport = CGSize.zero
+    var fixedSessionActive: Bool { recording && session?.protocolID != nil && session?.ended == nil }
+    func updateViewport(_ size: CGSize) {
+        viewport = size
+        if fixedSessionActive, let current = session {
+            if Int(size.width.rounded()) != current.viewportWidth || Int(size.height.rounded()) != current.viewportHeight {
+                session?.viewportChanged = true
+            }
+        }
+    }
     private var shotCorrections: [UUID: Bool] = [:]
     private var targetObservations: [UUID: TargetObservation] = [:]
     private func inspectSessionSettings() {
@@ -721,6 +773,10 @@ private final class BarrageGame: ObservableObject {
 
     func start() {
         guard finishSession("New game started") else { return }
+        if rules.adapted && selectedPlayer != nil && sessionPurpose.fixedProtocol {
+            rules = MeasurementProtocol.rules(profile:rules.playProfile,device:rules.inputDevice)
+            difficulty = .veteran; mode = .classic
+        }
         recordToBeat=highScore
         hostiles = []; defenses = []; bursts = []; launches = []
         hitStreak = 0; battlePulse = 0; tripleBonus = nil; lastAlertTone = -100
@@ -743,6 +799,15 @@ private final class BarrageGame: ObservableObject {
         if rules.adapted, let player = selectedPlayer {
             session = PlayerSession(purpose:sessionPurpose,rules:rules,difficulty:difficulty,graphics:mode,
                                     deviceModel:sessionDeviceModel,inputHand:sessionInputHand)
+            if sessionPurpose.fixedProtocol {
+                session?.protocolID = MeasurementProtocol.identifier
+                session?.protocolCompleted = false
+                session?.viewportWidth = Int(viewport.width.rounded())
+                session?.viewportHeight = Int(viewport.height.rounded())
+                session?.viewportChanged = false
+                session?.pauseCount = 0
+                aim = Point2(x:0.5,y:0.4)
+            }
             recordingPlayer = player; recording = true
         }
         nextWave()
@@ -783,12 +848,12 @@ private final class BarrageGame: ObservableObject {
         pattern = wave < 2 ? .wide : [.wide,.flank,.cluster,.mirv][(wave-1)%4]
         assault = pattern.rawValue
         combo = 0; lastIntercept = -100
-        quota = max(3,min(55,Int(Double(min(30,6+wave*3))*Double(rules.waveSize)/100)))
+        quota = fixedSessionActive ? MeasurementProtocol.cities.count : max(3,min(55,Int(Double(min(30,6+wave*3))*Double(rules.waveSize)/100)))
         waiting = false
-        message = "WAVE \(wave) — \(assault)"
+        message = fixedSessionActive ? "MEASUREMENT — 12 TARGETS" : "WAVE \(wave) — \(assault)"
     }
     func select(_ n: Int) { if (0..<3).contains(n) { selected = n } }
-    func cycleBattery() { selected = (selected + 1) % batteries.count }
+    func cycleBattery() { if !fixedSessionActive { selected = (selected + 1) % batteries.count } }
     func redistributeAmmo() {
         guard running && !paused && !waiting && supplyTruck == nil else { return }
         if rules.freeAmmo { message="UNLIMITED AMMUNITION"; return }
@@ -828,6 +893,11 @@ private final class BarrageGame: ObservableObject {
     func stopFiring() { isFiringStream=false;repeatFireTime=0 }
     func fire(_ location: Point2, keyboard: Bool = false) {
         guard running && !paused && !waiting else { return }
+        if fixedSessionActive {
+            guard hostiles.count == 1, let missile = hostiles.first,
+                  let observation = targetObservations[missile.id], !observation.responded else { return }
+            // One intentional firing opportunity per target, regardless of input device.
+        }
         if rules.playProfile != .arcade && rules.automaticBattery {
             let available = batteries.indices.filter { rules.freeAmmo || ammo[$0] > 0 }
             if let closest = available.min(by: { abs(batteries[$0]-location.x) < abs(batteries[$1]-location.x) }) {
@@ -885,7 +955,7 @@ private final class BarrageGame: ObservableObject {
     func togglePause() {
         guard running && !waiting else { return }
         paused.toggle()
-        if paused { stopFiring() }
+        if paused { stopFiring(); if fixedSessionActive { session?.pauseCount = (session?.pauseCount ?? 0) + 1 } }
         message = paused ? "PAUSED" : "DEFEND THE CITIES"
     }
     func key(_ input: String) {
@@ -1079,12 +1149,13 @@ private final class BarrageGame: ObservableObject {
             recovery = 1.2
             message = "NEXT FORMATION INBOUND"
         }
-        if recovery == 0 { spawnTimer += dt }
+        if recovery == 0 { if !fixedSessionActive || (hostiles.isEmpty && defenses.isEmpty && !bursts.contains(where: { !$0.hostile })) { spawnTimer += dt } }
         let interval = max(0.24,difficulty.interval * pow(0.94,Double(wave-1)) * 100/Double(max(25,rules.missileSpawnRate)))
         if recovery == 0 && spawned < quota && spawnTimer >= interval && hostiles.count < (rules.oneTarget ? 1 : (difficulty == .ace ? 10 : 8)) && (!rules.oneTarget || (defenses.isEmpty && !bursts.contains(where: { !$0.hostile }))) {
             spawnTimer -= interval
             spawnEnemy()
             spawned += 1
+            if fixedSessionActive { spawnTimer = 0; aim = Point2(x:0.5,y:0.4) }
         }
         var children: [Hostile] = []
         for i in hostiles.indices {
@@ -1253,7 +1324,13 @@ private final class BarrageGame: ObservableObject {
             running = false; gameOver = true
             message = "GAME OVER — SCORE \(score)"
             if recording { _ = finishSession("Game over") }
-        } else if spawned >= quota && meteorSpawned >= meteorQuota && meteors.isEmpty && hostiles.isEmpty && fallingBombs.isEmpty && defenses.isEmpty && bomber == nil && atomicShots.isEmpty {
+        } else if spawned >= quota && meteorSpawned >= meteorQuota && meteors.isEmpty && hostiles.isEmpty && fallingBombs.isEmpty && defenses.isEmpty && bomber == nil && atomicShots.isEmpty && (!fixedSessionActive || !bursts.contains(where: { !$0.hostile })) {
+            if fixedSessionActive {
+                session?.protocolCompleted = session?.targetsResolved == MeasurementProtocol.cities.count
+                running = false; waiting = false; stopFiring()
+                _ = finishSession("Fixed measurement completed")
+                return
+            }
             waiting = true
             let bonus = alive*100 + ammo.reduce(0,+)*5 + bestCombo*20
             score += bonus
@@ -1262,7 +1339,7 @@ private final class BarrageGame: ObservableObject {
         }
     }
     func saveBattle() -> Bool {
-        guard running || waiting else { return false }
+        guard !fixedSessionActive, running || waiting else { return false }
         let battle=SavedBattle(name:"Wave \(wave) • Score \(score)",rules:rules,mode:mode,difficulty:difficulty,
             hostiles:hostiles,defenses:defenses,bursts:bursts,cities:cities,ammo:ammo,
             waveOpeningAmmo:waveOpeningAmmo,selected:selected,
@@ -1345,6 +1422,15 @@ private final class BarrageGame: ObservableObject {
         }
     }
     private func spawnEnemy() {
+        if fixedSessionActive {
+            let city = MeasurementProtocol.cities[spawned % MeasurementProtocol.cities.count]
+            let origin = Point2(x:cityLocations[city],y:0.02)
+            let missile = Hostile(origin:origin,point:origin,target:Point2(x:origin.x,y:ground),
+                                  speed:0.084*0.70,splits:false)
+            hostiles.append(missile); registerTarget(missile)
+            message = "MEASUREMENT TARGET \(spawned+1) / \(MeasurementProtocol.cities.count)"
+            return
+        }
         let targets = cityLocations.indices.filter { cities[$0] }
         let zone = rules.adapted ? rules.targetZone.range(for: spawned) : TargetZone.all.range(for: spawned)
         let zoned = rules.adapted && rules.targetZone != .all
@@ -1653,7 +1739,8 @@ private struct PlayerProfilePanel: View {
                 DisclosureGroup("Session history (\(saved.sessions?.count ?? 0))") {
                     ForEach((saved.sessions ?? []).sorted { $0.started > $1.started }) { record in
                         VStack(alignment:.leading,spacing:4) {
-                            Text(record.started.formatted() + " • " + record.purpose.rawValue).font(.headline)
+                            Text(record.started.formatted() + " • " + record.purpose.displayName).font(.headline)
+                            if let protocolID = record.protocolID { Text("\(protocolID) • \(record.targetsResolved)/12 resolved • \(record.protocolCompleted == true ? "Completed" : "Incomplete") • \(record.viewportLabel)") }
                             Text("\(record.rules.inputDevice.rawValue) • \(record.deviceModel) • \(record.inputHand) • \(record.rules.playProfile.rawValue)")
                             Text("Active play \(Int(record.seconds)) s • wave \(record.lastWave) • \(record.endReason)")
                             Text("Shots: \(record.hitCount)/\(record.resolved) resolved hit (\(record.accuracyText)); \(record.unresolved) unresolved")
@@ -1668,8 +1755,11 @@ private struct PlayerProfilePanel: View {
                         }.font(.caption).padding(.vertical,5)
                         Divider()
                     }
-                    Text("Descriptive game observations only. No age norms, clinical conclusions or standardized device comparison yet.").font(.caption).foregroundStyle(.secondary)
+                    Text("Descriptive game observations only. Fixed tasks are repeatable game protocols, not validated clinical tests.").font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
+                DeviceComparisonPanel(records:saved.sessions ?? [])
             }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. Session history is local and opt-in; clinical reports are not yet implemented. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
@@ -1679,6 +1769,40 @@ private struct PlayerProfilePanel: View {
         .confirmationDialog("Delete this local player profile?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: remove)
             Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+private struct DeviceComparisonPanel: View {
+    let records: [PlayerSession]
+    private var eligible: [PlayerSession] { records.filter { $0.comparable } }
+    private var viewports: [String] { Array(Set(eligible.map { $0.viewportLabel })).sorted() }
+    private func summary(_ group: [PlayerSession]) -> String {
+        let hit = group.reduce(0) { $0 + $1.targetsHit }
+        let total = group.reduce(0) { $0 + $1.targetsResolved }
+        let n = group.reduce(0) { $0 + $1.responseCount }
+        let sum = group.reduce(0.0) { $0 + $1.responseSum }
+        let rate = total > 0 ? String(format:"%.0f%%",Double(hit)*100/Double(total)) : "—"
+        let delay = n > 0 ? String(format:"%.2f s (n=%d)",sum/Double(n),n) : "—"
+        return "\(group.count) sessions • \(hit)/\(total) targets (\(rate)) • first-shot delay \(delay)"
+    }
+    var body: some View {
+        DisclosureGroup("Fixed measurement / device comparison") {
+            if eligible.isEmpty {
+                Text("Complete a fixed measurement or input device evaluation with a declared device to begin comparing.").font(.caption)
+            }
+            ForEach(viewports,id:\.self) { viewport in
+                let same = eligible.filter { $0.viewportLabel == viewport }
+                let groups = Dictionary(grouping:same,by:{ $0.deviceLabel })
+                Text("Playing area: " + viewport).font(.headline)
+                ForEach(groups.keys.sorted(),id:\.self) { key in
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(key).font(.subheadline.bold())
+                        Text(summary(groups[key] ?? [])).font(.caption)
+                    }.padding(.vertical,3)
+                }
+            }
+            Text("Only completed v1 protocol sessions with stable recorded settings and playing area are included. Device is user-declared; hand, familiarity, rest, OS sensitivity and order can affect results. No causal or clinical conclusion. Repeat in counterbalanced order and keep physical setup consistent.").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -1815,7 +1939,10 @@ private struct CustomGameSettings: View {
                             Toggle("Record this player's session locally",isOn:$trackSession).disabled(player == nil)
                             if trackSession && player != nil {
                                 Picker("Session purpose",selection:$purpose) {
-                                    ForEach(SessionPurpose.allCases) { Text($0.rawValue).tag($0) }
+                                    ForEach(SessionPurpose.allCases) { Text($0.displayName).tag($0) }
+                                }
+                                if purpose.fixedProtocol {
+                                    Text("Fixed protocol: 12 targets, four per region, one shot per target, fixed paths/speed, Classic graphics, protected cities, no aiming correction. These rules replace custom gameplay settings at launch; input device selection is retained. Complete all 12 targets for comparison.").font(.caption).foregroundStyle(.secondary)
                                 }
                                 TextField("Actual device model (optional)",text:$deviceModel)
                                 Picker("Input hand",selection:$inputHand) {
@@ -1947,6 +2074,7 @@ private struct CustomGameSettings: View {
                 Spacer()
                 Button("Cancel",action:onCancel)
                 Button("Apply & Start",action:onApply).buttonStyle(.borderedProminent)
+                    .disabled(rules.adapted && trackSession && player != nil && purpose.fixedProtocol && rules.inputDevice == .unspecified)
             }.padding(16)
         }
         .frame(width:680,height:740)
@@ -1980,8 +2108,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15d")
-                                .help("Source build identifier: v2026.12.15d")
+                            Text("v2026.12.15e")
+                                .help("Source build identifier: v2026.12.15e")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
@@ -2004,7 +2132,7 @@ private struct BarrageWindow: View {
                     Button("Save Game") {
                         if game.saveBattle() { saveNotice="Battle saved." }
                         else { saveNotice="Start a battle before saving." }
-                    }
+                    }.disabled(game.fixedSessionActive)
                     Button("Resume") { savedBattles=BattleStore.list();showSaved=true }
                     if game.rules.playProfile == .arcade && game.hasUnclaimedHighScore {
                         Button("Claim High Score") {
@@ -2013,7 +2141,7 @@ private struct BarrageWindow: View {
                         }.help("Enter initials for an existing high score")
                     }
                     Toggle("Sound",isOn:$game.rules.soundEnabled)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(.checkbox).disabled(game.fixedSessionActive)
                     Button("New Game") { game.start() }
                         .buttonStyle(.borderedProminent)
                         .tint(.cyan)
@@ -2025,7 +2153,7 @@ private struct BarrageWindow: View {
                         .foregroundStyle(.gray)
                     HStack(spacing:3) {
                         ForEach(Difficulty.allCases) { level in
-                            Button(level.rawValue) { game.difficulty=level }
+                            Button(level.rawValue) { game.difficulty=level }.disabled(game.fixedSessionActive)
                                 .buttonStyle(.plain)
                                 .font(.system(size:12,weight:.semibold))
                                 .foregroundStyle(game.difficulty == level ? Color.black : Color.white)
@@ -2051,7 +2179,7 @@ private struct BarrageWindow: View {
                         .foregroundStyle(.gray)
                     HStack(spacing:3) {
                         ForEach(VisualMode.allCases) { visual in
-                            Button(visual.rawValue) { game.mode=visual }
+                            Button(visual.rawValue) { game.mode=visual }.disabled(game.fixedSessionActive)
                                 .buttonStyle(.plain)
                                 .font(.system(size:12,weight:.semibold))
                                 .foregroundStyle(game.mode == visual ? Color.black : Color.white)
@@ -2084,6 +2212,8 @@ private struct BarrageWindow: View {
                         game.stopFiring()
                     })
                     .overlay(KeyboardCapture(onKey:game.key, onTabPress:game.cycleBattery).allowsHitTesting(false))
+                    .onAppear { game.updateViewport(geometry.size) }
+                    .onChange(of:geometry.size) { size in game.updateViewport(size) }
                 }
                 BarrageTelemetry(game: game)
                     .frame(width: 205)
