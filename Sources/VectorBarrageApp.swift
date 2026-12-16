@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15j"
+    var build = "2026.12.15k"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -529,7 +529,7 @@ private struct PlayerSession: Codable, Identifiable {
     var measurementRevision: String {
         // These releases share the same Balanced12 gameplay and event measurement code.
         // Unknown future builds remain separate until their measurement equivalence is reviewed.
-        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j"].contains(build) ? "Balanced12-r1" : build
+        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j","2026.12.15k"].contains(build) ? "Balanced12-r1" : build
     }
     var comparisonKey: String { [protocolID ?? "", measurementRevision, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
     var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
@@ -1605,7 +1605,7 @@ private struct PlayerGoal: Codable, Identifiable {
     var id = UUID()
     var title: String
     var metric: GoalMetric
-    var baselineID: UUID
+    var baselineID: UUID?
     var target: Double
     var consecutive: Int
     var created = Date()
@@ -1613,11 +1613,12 @@ private struct PlayerGoal: Codable, Identifiable {
     var notes: String
     var archived = false
     func baseline(in records: [PlayerSession]) -> PlayerSession? {
-        records.first { $0.id == baselineID }
+        guard let baselineID else { return nil }
+        return records.first { $0.id == baselineID && metric.value($0) != nil }
     }
     func followups(in records: [PlayerSession]) -> [PlayerSession] {
         guard let base = baseline(in:records) else { return [] }
-        return records.filter { $0.id != base.id && $0.started >= created && $0.comparable && $0.comparisonKey == base.comparisonKey }
+        return records.filter { $0.id != base.id && $0.started >= created && $0.started > base.started && $0.comparable && $0.comparisonKey == base.comparisonKey }
             .sorted { $0.started < $1.started }
     }
     func meets(_ value: Double) -> Bool { metric.lowerIsBetter ? value <= target : value >= target }
@@ -1927,23 +1928,29 @@ private struct PlayerGoalsPanel: View {
     @State private var reviewDate = Date()
     @State private var notes = ""
     @State private var showArchived = false
+    @State private var saveError = ""
     private var records: [PlayerSession] { player.sessions ?? [] }
     private var baselines: [PlayerSession] {
         records.filter { metric.value($0) != nil }.sorted { $0.started > $1.started }
     }
     private var selectedBaseline: PlayerSession? { baselines.first { $0.id == baselineID } }
     private var canSave: Bool {
-        canEdit && !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && selectedBaseline != nil &&
+        canEdit && !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
         target.isFinite && (metric.lowerIsBetter ? target > 0 : target >= 0 && target <= 100)
     }
     private func reset() {
         title = ""; metric = .interception; baselineID = nil; target = 75
-        consecutive = 3; hasReviewDate = false; reviewDate = Date(); notes = ""
+        consecutive = 3; hasReviewDate = false; reviewDate = Date(); notes = ""; saveError = ""
+    }
+    private func baselineLabel(_ record: PlayerSession, metric: GoalMetric) -> String {
+        let date = record.started.formatted(date:.abbreviated,time:.shortened)
+        return date + " • " + record.deviceLabel + " • " + metric.formatted(metric.value(record))
     }
     private func goalHeader(_ goal: PlayerGoal, met: Bool, hasFollowup: Bool) -> some View {
         let status: String
         let color: Color
         if goal.archived { status = "Archived"; color = .secondary }
+        else if goal.baseline(in:records) == nil { status = "Awaiting baseline"; color = .orange }
         else if met { status = "Criterion met"; color = .green }
         else if !hasFollowup { status = "Awaiting follow-up"; color = .cyan }
         else { status = "In progress"; color = .cyan }
@@ -1962,7 +1969,16 @@ private struct PlayerGoalsPanel: View {
             Text(setup).font(.caption)
             Text("Baseline: " + baselineValue + " · " + baselineDate).font(.caption)
         } else {
-            Text("Baseline unavailable; progress cannot be assessed.").font(.caption).foregroundStyle(Color.orange)
+            Text("Baseline pending. Complete an eligible fixed measurement, then select it below.").font(.caption).foregroundStyle(Color.orange)
+            Menu("Set Baseline") {
+                ForEach(records.filter { goal.metric.value($0) != nil }.sorted { $0.started > $1.started }) { row in
+                    Button(baselineLabel(row, metric:goal.metric)) {
+                        var updated = goal
+                        updated.baselineID = row.id
+                        saveError = onSave(updated) ? "" : "Could not save baseline. See local storage status."
+                    }
+                }
+            }.disabled(!canEdit || !records.contains(where: { goal.metric.value($0) != nil }))
         }
     }
     @ViewBuilder
@@ -2005,7 +2021,7 @@ private struct PlayerGoalsPanel: View {
                 Spacer()
                 Button("New Goal") { reset(); adding = true }.disabled(!canEdit)
             }
-            Text("Set individualized game-performance objectives from a completed, comparable measurement session. These are not clinical outcome measures.").font(.caption).foregroundStyle(.secondary)
+            Text("Create a goal now, then establish a baseline from a completed fixed measurement when ready. These are game-performance objectives, not clinical outcome measures.").font(.caption).foregroundStyle(.secondary)
             if adding {
                 VStack(alignment:.leading,spacing:10) {
                     TextField("Goal name",text:$title)
@@ -2013,13 +2029,13 @@ private struct PlayerGoalsPanel: View {
                         ForEach(GoalMetric.allCases) { Text($0.rawValue).tag($0) }
                     }.onChange(of:metric) { m in baselineID = nil; target = m.lowerIsBetter ? 3 : 75 }
                     Picker("Baseline session",selection:$baselineID) {
-                        Text("Select a completed session").tag(Optional<UUID>.none)
+                        Text("Set baseline later").tag(Optional<UUID>.none)
                         ForEach(baselines) { row in
-                            Text(row.started.formatted(date:.abbreviated,time:.shortened) + " • " + row.deviceLabel + " • " + metric.formatted(metric.value(row))).tag(Optional(row.id))
+                            Text(baselineLabel(row,metric:metric)).tag(Optional(row.id))
                         }
                     }
                     if baselines.isEmpty {
-                        Text("Complete a suitable fixed measurement first. Delay goals require a response to all 12 targets.").font(.caption).foregroundStyle(.orange)
+                        Text("No eligible baseline yet. You can still save this goal. For a delay baseline, respond to all 12 targets in a completed fixed measurement.").font(.caption).foregroundStyle(.secondary)
                     }
                     if let base = selectedBaseline {
                         Text("Baseline: " + metric.formatted(metric.value(base)) + " • " + base.viewportLabel).font(.caption)
@@ -2037,13 +2053,17 @@ private struct PlayerGoalsPanel: View {
                         Button("Cancel") { adding = false }
                         Spacer()
                         Button("Save Goal") {
-                            guard let base = selectedBaseline,canSave else { return }
-                            let goal = PlayerGoal(title:String(title.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120)),metric:metric,baselineID:base.id,target:target,consecutive:consecutive,reviewDate:hasReviewDate ? reviewDate : nil,notes:String(notes.prefix(1000)))
+                            guard canSave else { return }
+                            let goal = PlayerGoal(title:String(title.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120)),metric:metric,baselineID:selectedBaseline?.id,target:target,consecutive:consecutive,reviewDate:hasReviewDate ? reviewDate : nil,notes:String(notes.prefix(1000)))
                             if onSave(goal) { adding = false; reset() }
+                            else { saveError = "Goal could not be saved. Check local storage status and try again." }
                         }.buttonStyle(.borderedProminent).disabled(!canSave)
                     }
+                    if !canEdit { Text("Local player storage is unavailable.").font(.caption).foregroundStyle(.orange) }
+                    else if title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { Text("Enter a goal name to enable Save Goal.").font(.caption).foregroundStyle(.secondary) }
                 }.padding(12).background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:8))
             }
+            if !saveError.isEmpty { Text(saveError).font(.caption).foregroundStyle(.orange) }
             Toggle("Show archived goals",isOn:$showArchived)
             let goals = (player.goals ?? []).filter { showArchived || !$0.archived }
             if goals.isEmpty { Text("No goals yet.").foregroundStyle(.secondary) }
@@ -2752,8 +2772,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15j")
-                                .help("Source build identifier: v2026.12.15j")
+                            Text("v2026.12.15k")
+                                .help("Source build identifier: v2026.12.15k")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
