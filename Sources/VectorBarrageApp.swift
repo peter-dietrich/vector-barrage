@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import AVFoundation
+import Security
 
 @main
 struct VectorBarrageApp: App {
@@ -1182,6 +1183,241 @@ private enum BarragePresetStore {
     }
 }
 
+// Identifying information is deliberately separate from GameRules and saved battles.
+// The login Keychain is local to the macOS user; no sync or cloud service is used.
+private enum PlayerAgeBand: String, Codable, CaseIterable, Identifiable {
+    case unspecified = "Not specified", preschool = "3–5", child = "6–8", olderChild = "9–12"
+    case teen = "13–17", adult = "18–64", olderAdult = "65–79", oldestAdult = "80+"
+    var id: String { rawValue }
+    var guidance: String {
+        switch self {
+        case .preschool: return "Consider short, demonstrated activities and large, simple controls."
+        case .child, .olderChild: return "Offer age-appropriate instructions and choices; adjust motor demands independently."
+        case .teen, .adult, .olderAdult, .oldestAdult: return "Preserve authentic arcade presentation unless the player prefers otherwise."
+        case .unspecified: return "Choose presentation and difficulty based on preference and actual abilities."
+        }
+    }
+}
+
+private enum PlayerNeed: String, Codable, CaseIterable, Identifiable {
+    case autism = "Autism spectrum", aac = "Nonspeaking / AAC", attention = "ADHD / attention"
+    case cerebralPalsy = "Cerebral palsy", down = "Down syndrome", developmental = "Developmental delay"
+    case coordination = "Motor coordination / dyspraxia", stroke = "Stroke rehabilitation"
+    case brainInjury = "Brain injury", tremor = "Parkinson’s / tremor", ms = "Multiple sclerosis"
+    case cognition = "Cognitive accessibility", vision = "Low vision", hearing = "Hearing accessibility"
+    case arthritis = "Arthritis / reduced grip", sensory = "Sensory accessibility"
+    case limitedMovement = "Limited movement / one-handed access"
+    var id: String { rawValue }
+    var guidance: String {
+        switch self {
+        case .autism, .sensory: return "Try a predictable, quiet battlefield and reduced effects if preferred."
+        case .aac: return "Use the player’s established access method; speech is not required."
+        case .attention, .brainInjury, .cognition: return "Consider fewer simultaneous targets and short practice blocks."
+        case .down, .developmental: return "Offer demonstrations and adjustable pacing, without assuming ability."
+        case .cerebralPalsy, .coordination, .stroke, .tremor, .ms, .arthritis, .limitedMovement: return "Evaluate pointer or keyboard access, automatic battery selection and larger interception areas."
+        case .vision: return "Try high-contrast Classic graphics and a suitable accessible pointer or keyboard."
+        case .hearing: return "Use visual feedback; sound is optional."
+        }
+    }
+    var devices: [InputDevice] {
+        switch self {
+        case .aac, .limitedMovement, .cerebralPalsy: return [.switchAccess, .trackball, .joystick, .gaze, .head]
+        case .stroke, .coordination, .tremor, .ms, .arthritis: return [.trackball, .mouse, .keyboard, .joystick]
+        case .vision: return [.keyboard, .joystick, .gamepad]
+        default: return [.mouse, .trackpad, .keyboard]
+        }
+    }
+}
+
+private struct LocalPlayerProfile: Codable, Identifiable {
+    var id = UUID()
+    var name = ""
+    var age: PlayerAgeBand = .unspecified
+    var needs: Set<PlayerNeed> = []
+    var preferredDevice: InputDevice = .unspecified
+    var savedRules: GameRules? = nil
+}
+
+private enum LocalPlayerStore {
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "io.vectorbarrage.game.local-players",
+         kSecAttrAccount as String: "profiles-v1",
+         kSecAttrSynchronizable as String: false]
+    }
+    struct StoreError: LocalizedError {
+        let status: OSStatus
+        var errorDescription: String? {
+            "Local Keychain access failed (\(status)). Existing profiles have not been overwritten."
+        }
+    }
+    static func load() throws -> [LocalPlayerProfile] {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let data = result as? Data else {
+            throw StoreError(status: status)
+        }
+        return try JSONDecoder().decode([LocalPlayerProfile].self, from: data)
+    }
+    static func save(_ profiles: [LocalPlayerProfile]) throws {
+        let data = try JSONEncoder().encode(profiles)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var q = query
+            q[kSecValueData as String] = data
+            let inserted = SecItemAdd(q as CFDictionary, nil)
+            guard inserted == errSecSuccess else { throw StoreError(status: inserted) }
+        } else if status != errSecSuccess {
+            throw StoreError(status: status)
+        }
+    }
+}
+
+private struct PlayerProfilePanel: View {
+    @Binding var rules: GameRules
+    @Binding var mode: VisualMode
+    @State private var profiles: [LocalPlayerProfile] = []
+    @State private var selection: UUID?
+    @State private var draft = LocalPlayerProfile()
+    @State private var status = ""
+    @State private var canWrite = false
+    @State private var confirmDelete = false
+
+    private var cleanName: String { draft.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var suggestedDevices: String {
+        let candidates = Set(draft.needs.flatMap { $0.devices })
+        return InputDevice.allCases.filter { candidates.contains($0) }.map { $0.rawValue }.joined(separator: ", ")
+    }
+    private func reload() {
+        do {
+            profiles = try LocalPlayerStore.load().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            canWrite = true
+            status = ""
+        } catch {
+            canWrite = false
+            status = "Profiles unavailable: \(error.localizedDescription)"
+        }
+    }
+    private func persist() {
+        guard canWrite, !cleanName.isEmpty else { return }
+        var p = draft
+        p.name = String(cleanName.prefix(80))
+        p.savedRules = rules
+        do {
+            // Re-read the current records so a failed read or another open window cannot erase other players.
+            var updated = try LocalPlayerStore.load()
+            if let index = updated.firstIndex(where: { $0.id == p.id }) { updated[index] = p }
+            else { updated.append(p) }
+            try LocalPlayerStore.save(updated)
+            profiles = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            draft = p
+            selection = p.id
+            status = "Player and current game settings saved locally."
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+    private func remove() {
+        guard canWrite, let id = selection else { return }
+        do {
+            let updated = try LocalPlayerStore.load().filter { $0.id != id }
+            try LocalPlayerStore.save(updated)
+            profiles = updated
+            selection = nil
+            draft = LocalPlayerProfile()
+            status = "Player profile deleted."
+        } catch { status = error.localizedDescription }
+    }
+    private func applySuggestions() {
+        rules.inputDevice = draft.preferredDevice
+        // Only apply explicit suggestions on request, without changing identity or age into a difficulty score.
+        let needs = draft.needs
+        if !needs.isDisjoint(with: [.autism, .sensory, .brainInjury]) {
+            rules.soundEnabled = false; rules.reducedFlash = true
+            rules.sceneryEnabled = false; rules.randomStartHour = false
+        }
+        if !needs.isDisjoint(with: [.attention, .brainInjury, .cognition, .developmental, .down]) {
+            rules.waveSize = min(rules.waveSize, 50)
+            rules.missileSpeed = min(rules.missileSpeed, 60)
+            rules.missileSpawnRate = min(rules.missileSpawnRate, 50)
+        }
+        if !needs.isDisjoint(with: [.cerebralPalsy, .coordination, .stroke, .tremor, .ms, .arthritis, .limitedMovement]) {
+            rules.automaticBattery = true; rules.singleClickFire = true
+            rules.explosionRadius = max(rules.explosionRadius, 150)
+        }
+        if needs.contains(.vision) { mode = .classic }
+        status = "Suggested settings applied. Review and adjust before starting."
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Picker("Local player", selection: $selection) {
+                    Text("New / unnamed player").tag(Optional<UUID>.none)
+                    ForEach(profiles) { p in Text(p.name).tag(Optional(p.id)) }
+                }
+                Button("New") {
+                    selection = nil; draft = LocalPlayerProfile(); status = ""
+                }
+                Button("Reload", action: reload)
+            }
+            .onChange(of: selection) { id in
+                if let p = profiles.first(where: { $0.id == id }) { draft = p }
+                else { draft = LocalPlayerProfile() }
+            }
+            TextField("Name, nickname or patient identifier", text: $draft.name)
+                .textFieldStyle(.roundedBorder)
+            Picker("Age group (optional)", selection: $draft.age) {
+                ForEach(PlayerAgeBand.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Text(draft.age.guidance).font(.caption).foregroundStyle(.secondary)
+            Picker("Preferred input device", selection: $draft.preferredDevice) {
+                ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
+            }
+            DisclosureGroup("Optional conditions and access needs (\(draft.needs.count) selected)") {
+                ForEach(PlayerNeed.allCases) { need in
+                    Toggle(need.rawValue, isOn: Binding(get: { draft.needs.contains(need) },
+                        set: { enabled in
+                            if enabled { draft.needs.insert(need) } else { draft.needs.remove(need) }
+                        }))
+                }
+            }
+            ForEach(PlayerNeed.allCases.filter { draft.needs.contains($0) }) { need in
+                Text(need.guidance).font(.caption).foregroundStyle(.secondary)
+            }
+            if !suggestedDevices.isEmpty {
+                Text("Devices to evaluate: " + suggestedDevices).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Apply Suggestions", action: applySuggestions)
+                Button("Load Saved Settings") {
+                    if var saved = draft.savedRules {
+                        saved.playProfile = rules.playProfile
+                        rules = saved
+                        status = "Saved player settings loaded. Review before starting."
+                    }
+                }.disabled(draft.savedRules == nil)
+            }
+            HStack {
+                Button("Save Player", action: persist).disabled(!canWrite || cleanName.isEmpty)
+                Button("Delete Player", role: .destructive) { confirmDelete = true }
+                    .disabled(!canWrite || selection == nil)
+            }
+            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
+            Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. No session history or clinical reporting yet. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear(perform: reload)
+        .confirmationDialog("Delete this local player profile?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive, action: remove)
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
 private struct CustomGameSettings: View {
     @Binding var rules: GameRules
     @Binding var mode: VisualMode
@@ -1298,11 +1534,14 @@ private struct CustomGameSettings: View {
                             Text("Original Arcade rules and scoring. No player tracking is enabled.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Accessibility starting configuration; not a clinical prescription. Player records and clinical reporting are planned, not yet implemented.")
+                            Text("Accessibility starting configuration; not a clinical prescription. Named local players are optional.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if rules.playProfile != .arcade {
+                        Section("Local Player") {
+                            PlayerProfilePanel(rules: $rules, mode: $mode)
+                        }
                         Section("Input Device & Assistance") {
                             Picker("Actual input device",selection:$rules.inputDevice) {
                                 ForEach(InputDevice.allCases) { Text($0.rawValue).tag($0) }
@@ -1437,8 +1676,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15a")
-                                .help("Source build identifier: v2026.12.15a")
+                            Text("v2026.12.15b")
+                                .help("Source build identifier: v2026.12.15b")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
