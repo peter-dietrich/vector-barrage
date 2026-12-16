@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 import AVFoundation
 import Security
+import CoreText
+import UniformTypeIdentifiers
 
 @main
 struct VectorBarrageApp: App {
@@ -489,7 +491,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15l"
+    var build = "2026.12.15m"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -529,7 +531,7 @@ private struct PlayerSession: Codable, Identifiable {
     var measurementRevision: String {
         // These releases share the same Balanced12 gameplay and event measurement code.
         // Unknown future builds remain separate until their measurement equivalence is reviewed.
-        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j","2026.12.15k","2026.12.15l"].contains(build) ? "Balanced12-r1" : build
+        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j","2026.12.15k","2026.12.15l","2026.12.15m"].contains(build) ? "Balanced12-r1" : build
     }
     var comparisonKey: String { [protocolID ?? "", measurementRevision, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
     var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
@@ -1679,6 +1681,7 @@ private struct PlayerProfilePanel: View {
     var activePlayer: UUID?
     var showHistory: Bool
     var showGoals: Bool
+    var showReports: Bool
     @Binding var saveRequest: Int
     @Binding var saveEnabled: Bool
     @Binding var playerStatus: String
@@ -1788,7 +1791,7 @@ private struct PlayerProfilePanel: View {
                     }
                 } else if id == nil { draft = LocalPlayerProfile() }
             }
-            if !showHistory && !showGoals {
+            if !showHistory && !showGoals && !showReports {
             TextField("Name, nickname or patient identifier", text: $draft.name)
                 .textFieldStyle(.roundedBorder)
             Picker("Age group (optional)", selection: $draft.age) {
@@ -1832,6 +1835,12 @@ private struct PlayerProfilePanel: View {
                     .disabled(!canWrite || selection == nil || selection == activePlayer)
             }
             Text("Use Save Player in the footer to save your profile and the current game settings without starting a game.").font(.caption).foregroundStyle(.secondary)
+            } else if showReports {
+                if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
+                    PlayerReportsPanel(player:saved).id(saved.id)
+                } else {
+                    Text("Select or save a named player before creating a report.").foregroundStyle(.secondary)
+                }
             } else if showGoals {
                 if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                     PlayerGoalsPanel(player:saved,canEdit:canWrite,onSave:{ goal in
@@ -2195,6 +2204,343 @@ private struct PlayerObservationsPanel: View {
     }
 }
 
+private enum PlayerReportKind: String, CaseIterable, Identifiable {
+    case session = "Individual session", progress = "Progress & baselines"
+    case devices = "Input device evaluation", goals = "Goal review", comprehensive = "Comprehensive summary"
+    var id: String { rawValue }
+}
+private struct PlayerReportSection: Codable {
+    let heading: String
+    let lines: [String]
+}
+private struct PlayerReportDocument: Codable {
+    let schema = "VectorBarrage-report-1"
+    let title: String
+    let generated: Date
+    let period: String
+    let playerName: String?
+    let ageGroup: String?
+    let conditions: [String]?
+    let reportNotes: String?
+    let sections: [PlayerReportSection]
+    let sessions: [PlayerSession]
+    let goals: [PlayerGoal]
+    let limitations: String
+}
+private enum PlayerReportBuilder {
+    static let limitations = "Descriptive game-performance observations, not a diagnosis, validated clinical assessment or evidence of real-world functional improvement. Compare only equivalent measurement conditions. Device familiarity, fatigue, OS settings and physical assistance may affect results. Exports may contain sensitive information even when names are omitted."
+    static func date(_ d: Date) -> String { d.formatted(date:.abbreviated,time:.shortened) }
+    static func pct(_ n: Int,_ d: Int) -> String {
+        d > 0 ? String(format:"%.0f%%",Double(n)*100/Double(d)) : "Not measured"
+    }
+    static func sessionLines(_ row: PlayerSession) -> [String] {
+        var lines: [String] = []
+        lines.append(date(row.started) + " | " + row.purpose.displayName + " | " + row.deviceLabel)
+        lines.append("Profile: " + row.rules.playProfile.rawValue + " | Build: " + row.build + " | Active play: " + String(format:"%.1f min",row.seconds/60))
+        lines.append("Targets intercepted: \(row.targetsHit)/\(row.targetsResolved) resolved (\(pct(row.targetsHit,row.targetsResolved))); \(row.targetsPresented) presented.")
+        lines.append("Shots hit: \(row.hitCount)/\(row.resolved) resolved; \(row.unresolved) unresolved; \(row.correctedShots) aim-corrected shots.")
+        if let delay = row.meanDelay {
+            lines.append(String(format:"Mean first-shot delay: %.2f s (%d response samples).",delay,row.responseCount))
+        } else { lines.append("Mean first-shot delay: not measured.") }
+        lines.append("Without aim correction: \(row.uncorrectedHits)/\(row.uncorrectedHits+row.uncorrectedMisses) resolved hits. With correction: \(row.correctedHits)/\(row.correctedHits+row.correctedMisses). Other assistance may be active.")
+        for i in 0..<min(3,row.regions.count) {
+            let region = row.regions[i]
+            lines.append(["Left","Center","Right"][i] + ": \(region.intercepted)/\(region.intercepted+region.missed) resolved targets; \(region.presented) presented.")
+        }
+        lines.append("Protocol: " + (row.protocolID ?? "Unstandardized") + " | Viewport: " + row.viewportLabel + " | Eligible for matched comparison: " + (row.comparable ? "Yes" : "No"))
+        lines.append("Aim correction setting: \(row.rules.aimAssist)% | Target size: \(row.rules.targetSize)% | Missile speed: \(row.rules.missileSpeed)% | Auto battery: " + (row.rules.automaticBattery ? "On" : "Off"))
+        if row.changedSettings || row.viewportChanged == true { lines.append("Settings or viewport changed during the session.") }
+        if !row.notes.isEmpty { lines.append("Session notes: " + row.notes) }
+        return lines
+    }
+    static func build(player: LocalPlayerProfile, rows: [PlayerSession], kind: PlayerReportKind,
+                      period: String, includeName: Bool, includeConditions: Bool,
+                      includeText: Bool, notes: String) -> PlayerReportDocument {
+        // Preserve distinct device groups while removing user-entered device names by default.
+        var aliases: [String:String] = [:]
+        var sanitized: [PlayerSession] = []
+        for var row in rows.sorted(by:{$0.started<$1.started}) {
+            if !includeText {
+                let model = row.deviceModel.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !model.isEmpty {
+                    if aliases[model] == nil { aliases[model] = "Model \(aliases.count+1)" }
+                    row.deviceModel = aliases[model] ?? ""
+                }
+                row.notes = ""
+            }
+            sanitized.append(row)
+        }
+        let includesGoals = kind == .goals || kind == .comprehensive
+        let ids = Set(sanitized.map{$0.id})
+        var goals: [PlayerGoal] = []
+        if includesGoals {
+            for (i,var goal) in (player.goals ?? []).enumerated() {
+                if !includeText { goal.title = "Goal \(i+1)"; goal.notes = "" }
+                if let base = goal.baselineID, !ids.contains(base) { goal.baselineID = nil }
+                goals.append(goal)
+            }
+        }
+        var scoped = player
+        scoped.sessions = sanitized
+        scoped.goals = goals
+        var sections: [PlayerReportSection] = []
+        let eligible = sanitized.filter{$0.comparable}
+        sections.append(PlayerReportSection(heading:"Report scope",lines:[
+            "\(sanitized.count) recorded session(s); \(eligible.count) eligible for fixed-protocol comparisons.",
+            "Sessions are filtered by start date. Goal definitions are current; goal progress is evaluated only from selected sessions.",
+            includeText ? "User-entered device models, goal names and saved notes included." : "User-entered device models replaced by report-local aliases; goal names and saved notes withheld."
+        ]))
+        if kind == .progress || kind == .devices || kind == .comprehensive {
+            let groups = Dictionary(grouping:eligible,by:{$0.comparisonKey})
+            var lines: [String] = []
+            for key in groups.keys.sorted() {
+                guard let group = groups[key], let first = group.first, let last = group.last else { continue }
+                let base = group.first(where:{(player.baselineIDs ?? []).contains($0.id)}) ?? first
+                let n = group.reduce(0){$0+$1.targetsResolved}
+                let h = group.reduce(0){$0+$1.targetsHit}
+                lines.append(last.deviceLabel + " | " + last.rules.playProfile.rawValue + " | " + last.viewportLabel + " | " + last.measurementRevision)
+                lines.append("\(group.count) matched session(s), \(h)/\(n) intercepted (\(pct(h,n))).")
+                if kind != .devices, let a = base.targetRate, let b = last.targetRate {
+                    lines.append("Baseline " + date(base.started) + " to " + date(last.started) + ": " + String(format:"%.0f%% to %.0f%% (%+.1f pp).",a,b,b-a))
+                }
+            }
+            if lines.isEmpty { lines.append("No comparable measurement sessions in this selection.") }
+            if kind == .devices { lines.append("Device groups are descriptive, not causal comparisons. Match hand, profile, protocol, viewport, and physical setup before interpreting differences.") }
+            sections.append(PlayerReportSection(heading:kind == .devices ? "Device performance groups" : "Matched performance & baselines",lines:lines))
+        }
+        if kind == .progress || kind == .devices || kind == .comprehensive {
+            if let anchor = eligible.last {
+                let observations = PerformanceObservations.analyze(scoped,anchor:anchor)
+                var lines: [String] = ["Review through " + date(anchor.started) + " • " + anchor.deviceLabel]
+                for item in observations {
+                    lines.append(item.category + ": " + item.title)
+                    lines.append(item.evidence)
+                    lines.append(item.suggestion)
+                }
+                sections.append(PlayerReportSection(heading:"Rule-based observations",lines:lines))
+            }
+        }
+        if includesGoals {
+            var lines: [String] = []
+            for goal in goals {
+                let base = goal.baseline(in:sanitized)
+                let followups = goal.followups(in:sanitized)
+                let latest = followups.last.flatMap{goal.metric.value($0)}
+                let streak = goal.streak(in:sanitized)
+                lines.append(goal.title + (goal.archived ? " (archived)" : ""))
+                lines.append(goal.metric.rawValue + " | Target: " + (goal.metric.lowerIsBetter ? "at most " : "at least ") + goal.metric.formatted(goal.target))
+                lines.append("Baseline: " + goal.metric.formatted(base.flatMap{goal.metric.value($0)}) + " | Latest follow-up: " + goal.metric.formatted(latest))
+                lines.append(base == nil ? "Baseline unavailable in selected sessions; no achievement assessment." : "\(streak) consecutive qualifying follow-ups; \(goal.consecutive) required.")
+                if let review = goal.reviewDate { lines.append("Review date: " + review.formatted(date:.abbreviated,time:.omitted)) }
+                if !goal.notes.isEmpty { lines.append("Saved goal notes: " + goal.notes) }
+            }
+            if lines.isEmpty { lines.append("No individual goals recorded.") }
+            sections.append(PlayerReportSection(heading:"Individual goals",lines:lines))
+        }
+        if kind == .session || kind == .comprehensive {
+            for row in sanitized {
+                sections.append(PlayerReportSection(heading:"Session detail",lines:sessionLines(row)))
+            }
+        } else if !sanitized.isEmpty {
+            let lines = sanitized.map { row in
+                date(row.started) + " | " + row.deviceLabel + " | \(row.targetsHit)/\(row.targetsResolved) intercepted | " + (row.comparable ? "Matched protocol" : "Descriptive only")
+            }
+            sections.append(PlayerReportSection(heading:"Session register",lines:lines))
+        }
+        return PlayerReportDocument(title:kind.rawValue,generated:Date(),period:period,
+            playerName:includeName ? player.name : nil,
+            ageGroup:includeConditions ? player.age.rawValue : nil,
+            conditions:includeConditions ? player.needs.map{$0.rawValue}.sorted() : nil,
+            reportNotes:notes.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? nil : notes,
+            sections:sections,sessions:sanitized,goals:goals,limitations:limitations)
+    }
+}
+private enum PlayerReportExport {
+    static func csvCell(_ raw: String) -> String {
+        let stripped = raw.trimmingCharacters(in:.whitespacesAndNewlines.union(.controlCharacters))
+        let risky = stripped.first.map{"=+-@".contains($0)} ?? false
+        let value = (risky ? "'" : "") + raw
+        return "\"" + value.replacingOccurrences(of:"\"",with:"\"\"") + "\""
+    }
+    static func csv(_ doc: PlayerReportDocument) -> Data {
+        let headers = ["Session start","Purpose","Profile","Device","Model","Hand","Build","Protocol","Comparable","Viewport","Active seconds","Targets presented","Targets resolved","Targets hit","Shots fired","Shots resolved","Shots hit","Aim corrected shots","Corrected hits","Corrected misses","Uncorrected hits","Uncorrected misses","Response samples","Mean first-shot seconds","Left presented","Left resolved","Left hit","Center presented","Center resolved","Center hit","Right presented","Right resolved","Right hit","Settings changed","Viewport changed","Player name","Age group","Conditions","Session notes"]
+        var lines = [headers.map(csvCell).joined(separator:",")]
+        let iso = ISO8601DateFormatter()
+        for row in doc.sessions {
+            var cells: [String] = [iso.string(from:row.started),row.purpose.displayName,row.rules.playProfile.rawValue,row.rules.inputDevice.rawValue,row.deviceModel,row.inputHand,row.build,row.protocolID ?? "",String(row.comparable),row.viewportLabel,String(row.seconds)]
+            cells += [String(row.targetsPresented),String(row.targetsResolved),String(row.targetsHit),String(row.shots),String(row.resolved),String(row.hitCount),String(row.correctedShots),String(row.correctedHits),String(row.correctedMisses),String(row.uncorrectedHits),String(row.uncorrectedMisses),String(row.responseCount)]
+            cells.append(row.meanDelay.map{String($0)} ?? "")
+            for i in 0..<3 {
+                if row.regions.indices.contains(i) {
+                    let region = row.regions[i]
+                    cells += [String(region.presented),String(region.intercepted+region.missed),String(region.intercepted)]
+                } else { cells += ["","",""] }
+            }
+            cells += [String(row.changedSettings),row.viewportChanged.map{String($0)} ?? "",doc.playerName ?? "",doc.ageGroup ?? "",doc.conditions?.joined(separator:"; ") ?? "",row.notes]
+            lines.append(cells.map(csvCell).joined(separator:","))
+        }
+        return Data((lines.joined(separator:"\r\n")+"\r\n").utf8)
+    }
+    static func json(_ doc: PlayerReportDocument) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
+        return try encoder.encode(doc)
+    }
+    static func pdf(_ doc: PlayerReportDocument) throws -> Data {
+        let body = NSMutableAttributedString(string:"")
+        func append(_ value: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = .black, after: CGFloat = 5) {
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 3
+            style.paragraphSpacing = after
+            let font = bold ? NSFont.boldSystemFont(ofSize:size) : NSFont.systemFont(ofSize:size)
+            body.append(NSAttributedString(string:value+"\n",attributes:[.font:font,.foregroundColor:color,.paragraphStyle:style]))
+        }
+        append("VECTOR BARRAGE",size:11,bold:true,color:NSColor(calibratedRed:0.08,green:0.35,blue:0.42,alpha:1))
+        append(doc.title,size:25,bold:true,after:10)
+        append("Reporting period: "+doc.period)
+        append("Generated: "+PlayerReportBuilder.date(doc.generated))
+        append("Player: "+(doc.playerName ?? "Name withheld"))
+        if let age = doc.ageGroup { append("Age group: "+age) }
+        if let conditions = doc.conditions { append("Reported conditions / access needs: "+conditions.joined(separator:", ")) }
+        for section in doc.sections {
+            append(section.heading,size:15,bold:true,color:NSColor(calibratedRed:0.08,green:0.35,blue:0.42,alpha:1),after:7)
+            for line in section.lines { append(line) }
+        }
+        if let notes = doc.reportNotes { append("Facilitator report notes",size:15,bold:true); append(notes) }
+        append("Interpretation and privacy limits",size:14,bold:true)
+        append(doc.limitations,size:10)
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data:data as CFMutableData) else { throw CocoaError(.fileWriteUnknown) }
+        var media = CGRect(x:0,y:0,width:612,height:792)
+        guard let context = CGContext(consumer:consumer,mediaBox:&media,nil) else { throw CocoaError(.fileWriteUnknown) }
+        let setter = CTFramesetterCreateWithAttributedString(body as CFAttributedString)
+        let area = CGPath(rect:CGRect(x:50,y:56,width:512,height:686),transform:nil)
+        var offset = 0
+        var page = 1
+        while offset < body.length {
+            context.beginPDFPage(nil)
+            let frame = CTFramesetterCreateFrame(setter,CFRange(location:offset,length:0),area,nil)
+            let count = CTFrameGetVisibleStringRange(frame).length
+            guard count > 0 else {
+                context.endPDFPage(); context.closePDF()
+                throw CocoaError(.fileWriteUnknown)
+            }
+            context.textMatrix = .identity
+            CTFrameDraw(frame,context)
+            let footer = NSAttributedString(string:"Vector Barrage • Gameplay observations • Page \(page)",attributes:[.font:NSFont.systemFont(ofSize:9),.foregroundColor:NSColor.darkGray])
+            let line = CTLineCreateWithAttributedString(footer as CFAttributedString)
+            context.textPosition = CGPoint(x:50,y:30)
+            CTLineDraw(line,context)
+            context.endPDFPage()
+            offset += count
+            page += 1
+        }
+        context.closePDF()
+        return data as Data
+    }
+}
+private struct PlayerReportsPanel: View {
+    let player: LocalPlayerProfile
+    @State private var kind: PlayerReportKind = .comprehensive
+    @State private var filterDates = false
+    @State private var startDate = Calendar.current.date(byAdding:.day,value:-30,to:Date()) ?? Date()
+    @State private var endDate = Date()
+    @State private var sessionID: UUID?
+    @State private var includeName = false
+    @State private var includeConditions = false
+    @State private var includeText = false
+    @State private var notes = ""
+    @State private var result = ""
+    private var validDates: Bool { !filterDates || Calendar.current.startOfDay(for:startDate) <= Calendar.current.startOfDay(for:endDate) }
+    private var filtered: [PlayerSession] {
+        let rows = (player.sessions ?? []).sorted{$0.started>$1.started}
+        guard filterDates else { return rows }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for:startDate)
+        let end = calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:endDate)) ?? endDate
+        return rows.filter{$0.started >= start && $0.started < end}
+    }
+    private var selected: PlayerSession? { filtered.first{$0.id == sessionID} ?? filtered.first }
+    private var rows: [PlayerSession] {
+        if kind == .session { return selected.map{[$0]} ?? [] }
+        return filtered
+    }
+    private var period: String {
+        if !filterDates { return "All recorded dates" }
+        return startDate.formatted(date:.abbreviated,time:.omitted) + " through " + endDate.formatted(date:.abbreviated,time:.omitted)
+    }
+    private var canExport: Bool {
+        validDates && (!rows.isEmpty || ((kind == .goals || kind == .comprehensive) && !(player.goals ?? []).isEmpty))
+    }
+    @MainActor private func export(_ format: String) {
+        guard canExport else { return }
+        let doc = PlayerReportBuilder.build(player:player,rows:rows,kind:kind,period:period,includeName:includeName,includeConditions:includeConditions,includeText:includeText,notes:notes)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Vector-Barrage-Report."+format
+        panel.allowedContentTypes = [format == "pdf" ? .pdf : format == "csv" ? .commaSeparatedText : .json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data: Data
+            if format == "pdf" { data = try PlayerReportExport.pdf(doc) }
+            else if format == "csv" { data = PlayerReportExport.csv(doc) }
+            else { data = try PlayerReportExport.json(doc) }
+            try data.write(to:url,options:.atomic)
+            result = "Export saved: "+url.lastPathComponent
+        } catch { result = "Export failed: "+error.localizedDescription }
+    }
+    private var scopeControls: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Picker("Report type",selection:$kind) {
+                ForEach(PlayerReportKind.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Toggle("Limit session dates",isOn:$filterDates)
+            if filterDates {
+                DatePicker("From",selection:$startDate,displayedComponents:.date)
+                DatePicker("Through",selection:$endDate,displayedComponents:.date)
+            }
+            if kind == .session {
+                Picker("Session",selection:Binding(get:{selected?.id},set:{sessionID=$0})) {
+                    if filtered.isEmpty { Text("No sessions").tag(Optional<UUID>.none) }
+                    ForEach(filtered) { row in Text(PlayerReportBuilder.date(row.started)+" • "+row.deviceLabel).tag(Optional(row.id)) }
+                }
+            }
+            Text("\(rows.count) session(s) selected • \(rows.filter{$0.comparable}.count) comparable measurements").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private var privacyControls: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text("Privacy and facilitator notes").font(.headline)
+            Toggle("Include player name / identifier",isOn:$includeName)
+            Toggle("Include age group and reported conditions",isOn:$includeConditions)
+            Toggle("Include saved notes, goal names and device models",isOn:$includeText)
+            TextField("Optional notes included in PDF and JSON",text:$notes,axis:.vertical)
+                .textFieldStyle(.roundedBorder).lineLimit(3...6)
+            Text("Exports are local, ordinary files, not encrypted backups. Dates, settings and session identifiers may still be sensitive. Review before sharing. CSV contains session rows only; PDF and JSON include report narrative and selected goals.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("Professional reports").font(.title2.bold())
+            Text("Export descriptive performance records for a facilitator or occupational therapist.").font(.caption).foregroundStyle(.secondary)
+            scopeControls
+            Divider()
+            privacyControls
+            Divider()
+            if !validDates { Text("Choose an end date on or after the start date.").foregroundStyle(.orange) }
+            else if !canExport { Text("No records in the selected reporting scope.").foregroundStyle(.secondary) }
+            HStack {
+                Button("Export PDF") { export("pdf") }.buttonStyle(.borderedProminent).disabled(!canExport)
+                Button("Export CSV") { export("csv") }.disabled(!canExport || rows.isEmpty)
+                Button("Export JSON") { export("json") }.disabled(!canExport)
+            }
+            if !result.isEmpty { Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+            Text(PlayerReportBuilder.limitations).font(.caption).foregroundStyle(.secondary)
+        }.padding(.vertical,8)
+    }
+}
+
 // The dashboard reads existing local observations; it never invents missing samples.
 private struct PlayerDashboard: View {
     let player: LocalPlayerProfile
@@ -2464,7 +2810,7 @@ private struct DeviceComparisonPanel: View {
 }
 
 private enum CustomGameTab: String, CaseIterable, Identifiable {
-    case player = "Player", session = "Session", gameplay = "Gameplay", history = "History", goals = "Goals", setups = "Saved Setups"
+    case player = "Player", session = "Session", gameplay = "Gameplay", history = "History", goals = "Goals", reports = "Reports", setups = "Saved Setups"
     var id: String { rawValue }
 }
 
@@ -2635,9 +2981,9 @@ private struct CustomGameSettings: View {
     private var playerPanel: some View {
         ScrollView {
             Form {
-                Section(visibleTab == .goals ? "Individual goals" : visibleTab == .history ? "Player history & progress" : "Player profile") {
+                Section(visibleTab == .reports ? "Player reports & exports" : visibleTab == .goals ? "Individual goals" : visibleTab == .history ? "Player history & progress" : "Player profile") {
                     PlayerProfilePanel(rules:$rules,mode:$mode,selection:$player,activePlayer:activePlayer,
-                                       showHistory:visibleTab == .history,showGoals:visibleTab == .goals,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
+                                       showHistory:visibleTab == .history,showGoals:visibleTab == .goals,showReports:visibleTab == .reports,saveRequest:$saveRequest,saveEnabled:$saveEnabled,
                                        playerStatus:$playerStatus,playerName:$playerName)
                 }
             }.formStyle(.grouped).padding(.horizontal,8)
@@ -2815,7 +3161,7 @@ private struct CustomGameSettings: View {
                 // Keep the player editor mounted across adaptive tabs so unsaved edits
                 // and the footer's save action continue to work.
                 if rules.adapted {
-                    let showingPlayer = visibleTab == .player || visibleTab == .history || visibleTab == .goals
+                    let showingPlayer = visibleTab == .player || visibleTab == .history || visibleTab == .goals || visibleTab == .reports
                     playerPanel
                         .opacity(showingPlayer ? 1 : 0)
                         .allowsHitTesting(showingPlayer)
@@ -2825,7 +3171,7 @@ private struct CustomGameSettings: View {
                 case .gameplay: gameplayPanel
                 case .setups: setupsPanel
                 case .session: sessionPanel
-                case .player,.history,.goals: EmptyView()
+                case .player,.history,.goals,.reports: EmptyView()
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
             Divider()
@@ -2894,8 +3240,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15l")
-                                .help("Source build identifier: v2026.12.15l")
+                            Text("v2026.12.15m")
+                                .help("Source build identifier: v2026.12.15m")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
