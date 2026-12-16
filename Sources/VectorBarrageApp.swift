@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15g"
+    var build = "2026.12.15h"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -1769,6 +1769,9 @@ private struct PlayerProfilePanel: View {
             Text("Use Save Player in the footer to save your profile and the current game settings without starting a game.").font(.caption).foregroundStyle(.secondary)
             } else {
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
+                PlayerDashboard(player:saved).id(saved.id)
+            }
+            if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 DisclosureGroup("Session history (\(saved.sessions?.count ?? 0))") {
                     ForEach((saved.sessions ?? []).sorted { $0.started > $1.started }) { record in
                         VStack(alignment:.leading,spacing:4) {
@@ -1824,6 +1827,168 @@ private struct PlayerProfilePanel: View {
             Button("Delete", role: .destructive, action: remove)
             Button("Cancel", role: .cancel) {}
         }
+    }
+}
+
+// The dashboard reads existing local observations; it never invents missing samples.
+private struct PlayerDashboard: View {
+    let player: LocalPlayerProfile
+    @State private var chosen: UUID? = nil
+    @State private var aggregate = false
+    private var history: [PlayerSession] {
+        (player.sessions ?? []).sorted { $0.started > $1.started }
+    }
+    private var selected: PlayerSession? {
+        history.first(where: { $0.id == chosen }) ?? history.first
+    }
+    private var records: [PlayerSession] {
+        guard let current = selected else { return [] }
+        if aggregate && current.comparable {
+            return history.filter { $0.comparable && $0.comparisonKey == current.comparisonKey }
+        }
+        return [current]
+    }
+    private var targetHits: Int { records.reduce(0) { $0 + $1.targetsHit } }
+    private var targetResolved: Int { records.reduce(0) { $0 + $1.targetsResolved } }
+    private var targetShown: Int { records.reduce(0) { $0 + $1.targetsPresented } }
+    private var hits: Int { records.reduce(0) { $0 + $1.hitCount } }
+    private var resolved: Int { records.reduce(0) { $0 + $1.resolved } }
+    private var shots: Int { records.reduce(0) { $0 + $1.shots } }
+    private var seconds: Double { records.reduce(0) { $0 + $1.seconds } }
+    private var responseCount: Int { records.reduce(0) { $0 + $1.responseCount } }
+    private var responseSum: Double { records.reduce(0) { $0 + $1.responseSum } }
+    private var corrected: Int { records.reduce(0) { $0 + $1.correctedShots } }
+    private var rawCount: Int { records.reduce(0) { $0 + $1.rawDistanceCount } }
+    private var rawSum: Double { records.reduce(0) { $0 + $1.rawDistanceSum } }
+    private func rate(_ count: Int,_ total: Int) -> String {
+        total > 0 ? String(format:"%.0f%%",Double(count)*100/Double(total)) : "—"
+    }
+    private func region(_ index: Int) -> RegionResult {
+        var result = RegionResult()
+        for record in records where record.regions.indices.contains(index) {
+            result.presented += record.regions[index].presented
+            result.intercepted += record.regions[index].intercepted
+            result.missed += record.regions[index].missed
+        }
+        return result
+    }
+    private func metric(_ label: String,_ value: String,_ detail: String) -> some View {
+        VStack(alignment:.leading,spacing:5) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(.title2,design:.rounded).weight(.semibold)).monospacedDigit()
+            Text(detail).font(.caption2).foregroundStyle(.secondary)
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
+         .background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:8))
+    }
+    private func regionTile(_ index: Int) -> some View {
+        let data = region(index)
+        let total = data.intercepted + data.missed
+        let fraction = total > 0 ? Double(data.intercepted)/Double(total) : 0
+        let label = ["Left","Center","Right"][index]
+        return VStack(spacing:6) {
+            Text(label).font(.subheadline.weight(.medium))
+            Text(rate(data.intercepted,total)).font(.title2.monospacedDigit().bold())
+            Text("\(data.intercepted)/\(total) resolved").font(.caption)
+            Text("\(data.presented) shown").font(.caption2).foregroundStyle(.secondary)
+        }.frame(maxWidth:.infinity).padding(.vertical,13)
+         .background(total == 0 ? Color.gray.opacity(0.12) : Color.cyan.opacity(0.12+0.55*fraction),in:RoundedRectangle(cornerRadius:8))
+         .accessibilityElement(children:.combine)
+    }
+    private func shotRow(_ title: String,_ good: Int,_ bad: Int) -> some View {
+        let total = good + bad
+        return VStack(alignment:.leading,spacing:4) {
+            HStack {
+                Text(title).font(.caption)
+                Spacer()
+                Text("\(good)/\(total) • " + rate(good,total)).font(.caption.monospacedDigit())
+            }
+            GeometryReader { geo in
+                ZStack(alignment:.leading) {
+                    RoundedRectangle(cornerRadius:3).fill(Color.gray.opacity(0.2))
+                    RoundedRectangle(cornerRadius:3).fill(Color.cyan.opacity(0.75))
+                        .frame(width:total == 0 ? 0 : geo.size.width*CGFloat(Double(good)/Double(total)))
+                }
+            }.frame(height:8).accessibilityHidden(true)
+        }
+    }
+    private var comparisonRows: [PlayerSession] {
+        guard let current = selected,current.comparable else { return [] }
+        return history.filter { $0.comparable && $0.comparisonKey == current.comparisonKey }.reversed()
+    }
+    private var baseline: PlayerSession? {
+        comparisonRows.first(where: { (player.baselineIDs ?? []).contains($0.id) }) ?? comparisonRows.first
+    }
+    private var trend: some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text("Matched-session target interception").font(.headline)
+            if let base = baseline, let last = comparisonRows.last, let a = base.targetRate, let b = last.targetRate {
+                Text(String(format:"Baseline %.0f%% → latest %.0f%% (%+.1f percentage points)",a,b,b-a)).font(.caption)
+            }
+            if comparisonRows.count >= 2 {
+                GeometryReader { geo in
+                    ZStack {
+                        Path { p in
+                            for fraction in [0.0,0.5,1.0] {
+                                let y = 8 + (geo.size.height-16)*CGFloat(fraction)
+                                p.move(to:CGPoint(x:0,y:y)); p.addLine(to:CGPoint(x:geo.size.width,y:y))
+                            }
+                        }.stroke(Color.secondary.opacity(0.25),lineWidth:1)
+                        Path { p in
+                            for (i,row) in comparisonRows.enumerated() {
+                                let x = 6+(geo.size.width-12)*CGFloat(i)/CGFloat(max(1,comparisonRows.count-1))
+                                let y = 8+(geo.size.height-16)*CGFloat(1-(row.targetRate ?? 0)/100)
+                                if i == 0 { p.move(to:CGPoint(x:x,y:y)) } else { p.addLine(to:CGPoint(x:x,y:y)) }
+                            }
+                        }.stroke(Color.cyan,lineWidth:2.5)
+                    }
+                }.frame(height:84).accessibilityLabel("Interception rate over matched sessions, oldest to newest")
+                HStack { Text("Oldest"); Spacer(); Text("Newest") }.font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("Complete another matched session to establish a trend.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("Performance dashboard").font(.title2.bold())
+            Text(player.name + " • " + player.age.rawValue).font(.subheadline).foregroundStyle(.secondary)
+            if let current = selected {
+                Picker("Session",selection:Binding(get:{ selected?.id },set:{ value in chosen=value; aggregate=false })) {
+                    ForEach(history) { record in
+                        Text(record.started.formatted(date:.abbreviated,time:.shortened) + " · " + record.purpose.displayName).tag(Optional(record.id))
+                    }
+                }
+                Toggle("Combine comparable sessions for this setup",isOn:$aggregate).disabled(!current.comparable)
+                Text(current.deviceLabel + " • " + current.rules.playProfile.rawValue + " • build " + current.build).font(.caption)
+                if let protocolID = current.protocolID {
+                    Text(protocolID + " • " + current.viewportLabel + (current.comparable ? " • eligible for matched comparison" : " • not eligible for matched comparison")).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Unstandardized gameplay; inspect this session separately.").font(.caption).foregroundStyle(.secondary)
+                }
+                if current.changedSettings || current.viewportChanged == true {
+                    Text("Settings or playing area changed during this session.").font(.caption).foregroundStyle(.orange)
+                }
+                LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible()),GridItem(.flexible())],spacing:8) {
+                    metric("Targets intercepted",rate(targetHits,targetResolved),"\(targetHits)/\(targetResolved) resolved")
+                    metric("Shot accuracy",rate(hits,resolved),"\(hits)/\(resolved) resolved")
+                    metric("First-shot delay",responseCount > 0 ? String(format:"%.2f s",responseSum/Double(responseCount)) : "—","\(responseCount) single-target samples")
+                    metric("Active play",String(format:"%.1f min",seconds/60),"\(records.count) session(s)")
+                    metric("Aim correction",rate(corrected,shots),"\(corrected)/\(shots) shots corrected")
+                    metric("Raw aim distance",rawCount > 0 ? String(format:"%.1f%%",rawSum*100/Double(rawCount)) : "—","\(rawCount) normalized distance samples")
+                }
+                Text("Target presentation regions").font(.headline)
+                HStack(spacing:8) { ForEach(0..<3,id:\.self) { index in regionTile(index) } }
+                Text("Shading represents interception rate by initial missile region, not gaze, cursor location or a visual field assessment. \(max(0,targetShown-targetResolved)) targets unresolved.").font(.caption).foregroundStyle(.secondary)
+                Text("Aim assistance breakdown").font(.headline)
+                shotRow("No aim correction",records.reduce(0){$0+$1.uncorrectedHits},records.reduce(0){$0+$1.uncorrectedMisses})
+                shotRow("Aim corrected",records.reduce(0){$0+$1.correctedHits},records.reduce(0){$0+$1.correctedMisses})
+                Text("No aim correction does not mean no other assistance. Automatic battery selection and other accommodations may be active.").font(.caption).foregroundStyle(.secondary)
+                if current.comparable { trend }
+                Text("Descriptive gameplay measures only. Compare equivalent setups and review results with the player or clinician; no diagnosis or clinical outcome is inferred.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("No recorded sessions yet. Start a recorded session from the Session tab to populate this dashboard.").foregroundStyle(.secondary)
+            }
+        }.padding(.vertical,6)
     }
 }
 
@@ -2325,8 +2490,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15g")
-                                .help("Source build identifier: v2026.12.15g")
+                            Text("v2026.12.15h")
+                                .help("Source build identifier: v2026.12.15h")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
