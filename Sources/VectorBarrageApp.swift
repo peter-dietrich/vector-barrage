@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15k"
+    var build = "2026.12.15l"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -529,7 +529,7 @@ private struct PlayerSession: Codable, Identifiable {
     var measurementRevision: String {
         // These releases share the same Balanced12 gameplay and event measurement code.
         // Unknown future builds remain separate until their measurement equivalence is reviewed.
-        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j","2026.12.15k"].contains(build) ? "Balanced12-r1" : build
+        ["2026.12.15f","2026.12.15g","2026.12.15h","2026.12.15i","2026.12.15j","2026.12.15k","2026.12.15l"].contains(build) ? "Balanced12-r1" : build
     }
     var comparisonKey: String { [protocolID ?? "", measurementRevision, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
     var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
@@ -1854,6 +1854,7 @@ private struct PlayerProfilePanel: View {
             } else {
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 PlayerDashboard(player:saved).id(saved.id)
+                PlayerObservationsPanel(player:saved).id(saved.id)
             }
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 DisclosureGroup("Session history (\(saved.sessions?.count ?? 0))") {
@@ -2070,6 +2071,127 @@ private struct PlayerGoalsPanel: View {
             ForEach(goals) { goal in goalCard(goal) }
             Text("Only later completed sessions with the same measurement revision, profile, declared device/model, hand and playing-area dimensions count. Missing measurements break a qualifying streak. Review actual comfort, assistance and functional transfer separately.").font(.caption).foregroundStyle(.secondary)
         }.padding(.vertical,8)
+    }
+}
+
+// Descriptive, deterministic observations shared with future local report exports.
+// Thresholds are reporting heuristics, not clinical cutoffs or age norms.
+private struct PerformanceObservation: Identifiable {
+    let id: String
+    let category: String
+    let title: String
+    let evidence: String
+    let suggestion: String
+}
+private enum PerformanceObservations {
+    static func percent(_ value: Double) -> String { String(format:"%.0f%%",value) }
+    static func delta(_ value: Double) -> String { String(format:"%+.1f pp",value) }
+    static func analyze(_ player: LocalPlayerProfile, anchor: PlayerSession) -> [PerformanceObservation] {
+        guard anchor.comparable else {
+            return [PerformanceObservation(id:"not-matched",category:"Measurement limits",title:"Descriptive session only",evidence:"This session does not meet the fixed measurement comparison criteria.",suggestion:"Complete an eligible fixed measurement before drawing longitudinal conclusions.")]
+        }
+        let history = (player.sessions ?? []).filter { $0.comparable && $0.comparisonKey == anchor.comparisonKey && $0.started <= anchor.started }.sorted { $0.started < $1.started }
+        let recent = Array(history.suffix(3))
+        guard !recent.isEmpty else { return [] }
+        var out: [PerformanceObservation] = []
+        let total = recent.reduce(0){$0+$1.targetsResolved}
+        let hits = recent.reduce(0){$0+$1.targetsHit}
+        let rate = Double(hits)*100/Double(max(1,total))
+        let overall = "\(hits)/\(total) targets intercepted (" + percent(rate) + ") across \(recent.count) matched session(s)."
+        out.append(PerformanceObservation(id:"overall",category:"Recorded performance",title:"Target interception",evidence:overall,suggestion:"Review alongside player comfort and input setup."))
+        if recent.count >= 3 {
+            var regional: [(name:String, hits:Int, total:Int, rate:Double)] = []
+            for i in 0..<3 {
+                let rows = recent.compactMap { $0.regions.indices.contains(i) ? $0.regions[i] : nil }
+                let n = rows.reduce(0){$0+$1.intercepted+$1.missed}
+                let h = rows.reduce(0){$0+$1.intercepted}
+                if n >= 12 && rows.count == recent.count {
+                    regional.append((["Left","Center","Right"][i],h,n,Double(h)*100/Double(n)))
+                }
+            }
+            if let best = regional.max(by:{$0.rate<$1.rate}), let worst = regional.min(by:{$0.rate<$1.rate}), regional.count == 3, best.rate-worst.rate >= 25 {
+                let evidence = "\(best.name): \(best.hits)/\(best.total) (" + percent(best.rate) + "); \(worst.name): \(worst.hits)/\(worst.total) (" + percent(worst.rate) + ")."
+                out.append(PerformanceObservation(id:"region-high",category:"Relative strength",title:best.name+" region performed better",evidence:evidence,suggestion:"Consider using this region for familiarization or successful practice."))
+                out.append(PerformanceObservation(id:"region-low",category:"Area to explore",title:worst.name+" region performed less consistently",evidence:evidence,suggestion:"Repeat balanced tasks and review device placement, display, posture and accessibility. This is not evidence of a visual field deficit."))
+            } else {
+                out.append(PerformanceObservation(id:"region-even",category:"Recorded performance",title:"No large regional contrast flagged",evidence:"Three recent matched sessions reviewed; the reporting rule flags regional gaps of at least 25 percentage points when all regions have sufficient samples.",suggestion:"Review exact regional counts rather than assuming equal ability."))
+            }
+        } else {
+            out.append(PerformanceObservation(id:"sample",category:"Measurement limits",title:"More sessions needed",evidence:"\(recent.count) of 3 matched sessions available for regional and consistency observations.",suggestion:"Repeat under the same setup before interpreting patterns."))
+        }
+        let base = history.first(where:{(player.baselineIDs ?? []).contains($0.id)}) ?? history.first
+        if let base, let baselineRate = base.targetRate, let latestRate = anchor.targetRate, base.id != anchor.id {
+            let change = latestRate-baselineRate
+            let description = change >= 8.333333 ? "Higher interception than baseline" : change <= -8.333333 ? "Lower interception than baseline" : "Similar interception to baseline"
+            let evidence = "\(base.targetsHit)/\(base.targetsResolved) → \(anchor.targetsHit)/\(anchor.targetsResolved) targets; " + delta(change) + "."
+            out.append(PerformanceObservation(id:"baseline",category:"Personal progress",title:description,evidence:evidence,suggestion:"Confirm across repeated sessions; one target represents about 8.3 percentage points."))
+            if let a = GoalMetric.firstShot.value(base), let b = GoalMetric.firstShot.value(anchor) {
+                let evidence = String(format:"Mean first-shot delay %.2f s → %.2f s (%+.2f s); 12 responses in each session.",a,b,b-a)
+                out.append(PerformanceObservation(id:"delay",category:"Personal progress",title:"First-shot timing",evidence:evidence,suggestion:"Interpret timing together with accuracy, not as a standalone cognitive reaction-time test."))
+            }
+        }
+        if recent.count >= 3 {
+            let values = recent.compactMap{$0.targetRate}
+            if let low = values.min(), let high = values.max() {
+                out.append(PerformanceObservation(id:"spread",category:"Consistency",title:"Recent session range",evidence:percent(low)+"–"+percent(high)+" across three matched sessions.",suggestion:"Review rest, familiarity and comfort if performance varies."))
+            }
+        }
+        let peers = (player.sessions ?? []).filter {
+            $0.comparable && $0.started <= anchor.started && $0.measurementRevision == anchor.measurementRevision &&
+            $0.protocolID == anchor.protocolID && $0.rules.playProfile == anchor.rules.playProfile &&
+            $0.viewportLabel == anchor.viewportLabel && $0.inputHand == anchor.inputHand && $0.deviceLabel != anchor.deviceLabel
+        }
+        let groups = Dictionary(grouping:peers,by:{$0.comparisonKey})
+        if recent.count >= 3 {
+            for key in groups.keys.sorted() {
+                guard let group = groups[key], group.count >= 3 else { continue }
+                let rows = Array(group.sorted{$0.started<$1.started}.suffix(3))
+                guard let other = rows.last else { continue }
+                let n = rows.reduce(0){$0+$1.targetsResolved}, h = rows.reduce(0){$0+$1.targetsHit}
+                let otherRate = Double(h)*100/Double(max(1,n))
+                let evidence = anchor.deviceLabel+": \(hits)/\(total) ("+percent(rate)+"); "+other.deviceLabel+": \(h)/\(n) ("+percent(otherRate)+")."
+                out.append(PerformanceObservation(id:"device-"+key,category:"Device comparison",title:"Observed difference: "+delta(otherRate-rate),evidence:evidence,suggestion:"Repeat in alternating order with equivalent physical setup. Device effects are not established by these observations."))
+            }
+        }
+        let goals = (player.goals ?? []).filter{!$0.archived}
+        for goal in goals {
+            guard let baseline = goal.baseline(in:history), baseline.comparisonKey == anchor.comparisonKey else { continue }
+            let streak = goal.streak(in:history)
+            out.append(PerformanceObservation(id:"goal-"+goal.id.uuidString,category:"Goal review",title:goal.title,evidence:"\(streak) consecutive qualifying follow-ups; \(goal.consecutive) required.",suggestion:"Review the goal with the player or facilitator; game performance does not establish real-world transfer."))
+        }
+        return out
+    }
+}
+private struct PlayerObservationsPanel: View {
+    let player: LocalPlayerProfile
+    @State private var chosen: UUID?
+    @State private var expanded = false
+    private var sessions: [PlayerSession] { (player.sessions ?? []).sorted{$0.started>$1.started} }
+    private var selected: PlayerSession? { sessions.first{$0.id == chosen} ?? sessions.first(where:{$0.comparable}) ?? sessions.first }
+    private func observationRow(_ item: PerformanceObservation) -> some View {
+        VStack(alignment:.leading,spacing:5) {
+            Text(item.category.uppercased()).font(.caption2.bold()).foregroundStyle(Color.cyan)
+            Text(item.title).font(.headline)
+            Text(item.evidence).font(.caption)
+            Text(item.suggestion).font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
+         .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:8))
+    }
+    var body: some View {
+        DisclosureGroup("Performance observations",isExpanded:$expanded) {
+            if let anchor = selected {
+                Picker("Review through session",selection:Binding(get:{selected?.id},set:{chosen=$0})) {
+                    ForEach(sessions) { row in
+                        Text(row.started.formatted(date:.abbreviated,time:.shortened)+" • "+row.deviceLabel).tag(Optional(row.id))
+                    }
+                }
+                Text("Rule-based observations for "+anchor.deviceLabel+". Uses up to three recent matched sessions for regional and consistency summaries.").font(.caption).foregroundStyle(.secondary)
+                ForEach(PerformanceObservations.analyze(player,anchor:anchor)) { item in observationRow(item) }
+                Text("Reporting heuristics only, not validated clinical cutoffs. No diagnosis, age norm, or treatment recommendation is inferred.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("Record a session to begin.").foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -2772,8 +2894,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15k")
-                                .help("Source build identifier: v2026.12.15k")
+                            Text("v2026.12.15l")
+                                .help("Source build identifier: v2026.12.15l")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
