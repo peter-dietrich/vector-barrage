@@ -1940,37 +1940,63 @@ private struct PlayerGoalsPanel: View {
         title = ""; metric = .interception; baselineID = nil; target = 75
         consecutive = 3; hasReviewDate = false; reviewDate = Date(); notes = ""
     }
+    private func goalHeader(_ goal: PlayerGoal, met: Bool, hasFollowup: Bool) -> some View {
+        let status: String
+        let color: Color
+        if goal.archived { status = "Archived"; color = .secondary }
+        else if met { status = "Criterion met"; color = .green }
+        else if !hasFollowup { status = "Awaiting follow-up"; color = .cyan }
+        else { status = "In progress"; color = .cyan }
+        return HStack {
+            Text(goal.title).font(.headline)
+            Spacer()
+            Text(status).font(.caption.bold()).foregroundStyle(color)
+        }
+    }
+    @ViewBuilder
+    private func goalBaseline(_ goal: PlayerGoal) -> some View {
+        if let base = goal.baseline(in:records) {
+            let setup = "Setup: " + base.deviceLabel + " • " + base.viewportLabel + " • " + (base.protocolID ?? "No protocol")
+            let baselineValue = goal.metric.formatted(goal.metric.value(base))
+            let baselineDate = base.started.formatted(date:.abbreviated,time:.omitted)
+            Text(setup).font(.caption)
+            Text("Baseline: " + baselineValue + " · " + baselineDate).font(.caption)
+        } else {
+            Text("Baseline unavailable; progress cannot be assessed.").font(.caption).foregroundStyle(Color.orange)
+        }
+    }
+    @ViewBuilder
+    private func goalDetails(_ goal: PlayerGoal) -> some View {
+        if let date = goal.reviewDate {
+            Text("Review: " + date.formatted(date:.abbreviated,time:.omitted)).font(.caption)
+        }
+        if !goal.notes.isEmpty { Text(goal.notes).font(.caption) }
+        Button(goal.archived ? "Restore Goal" : "Archive Goal") {
+            var changed = goal
+            changed.archived.toggle()
+            _ = onSave(changed)
+        }.disabled(!canEdit)
+    }
     private func goalCard(_ goal: PlayerGoal) -> some View {
-        let base = goal.baseline(in:records)
-        let sessions = goal.followups(in:records)
-        let latest = sessions.last
-        let value = latest.flatMap { goal.metric.value($0) }
-        let streak = goal.streak(in:records)
-        let met = streak >= goal.consecutive
+        let sessions: [PlayerSession] = goal.followups(in:records)
+        let value: Double? = sessions.last.flatMap { goal.metric.value($0) }
+        let streak: Int = goal.streak(in:records)
+        let targetLabel: String = goal.metric.rawValue + " • " + (goal.metric.lowerIsBetter ? "At most " : "At least ") + goal.metric.formatted(goal.target)
+        let latestLabel: String = "Latest matched follow-up: " + goal.metric.formatted(value) + " • \(sessions.count) follow-up sessions"
+        let progress: Double = Double(Swift.min(streak,goal.consecutive))
+        let required: Double = Double(Swift.max(1,goal.consecutive))
         return VStack(alignment:.leading,spacing:7) {
-            HStack {
-                Text(goal.title).font(.headline)
-                Spacer()
-                Text(goal.archived ? "Archived" : met ? "Criterion met" : sessions.isEmpty ? "Awaiting follow-up" : "In progress")
-                    .font(.caption.bold()).foregroundStyle(goal.archived ? Color.secondary : met ? Color.green : Color.cyan)
-            }
-            Text(goal.metric.rawValue + " • " + (goal.metric.lowerIsBetter ? "At most " : "At least ") + goal.metric.formatted(goal.target))
-            if let base {
-                Text("Setup: " + base.deviceLabel + " • " + base.viewportLabel + " • " + (base.protocolID ?? "No protocol")).font(.caption)
-                Text("Baseline: " + goal.metric.formatted(goal.metric.value(base)) + " · " + base.started.formatted(date:.abbreviated,time:.omitted)).font(.caption)
-            } else { Text("Baseline unavailable; progress cannot be assessed.").font(.caption).foregroundStyle(.orange) }
-            Text("Latest matched follow-up: " + goal.metric.formatted(value) + " • \(sessions.count) follow-up sessions").font(.caption)
-            ProgressView(value:Double(min(streak,goal.consecutive)),total:Double(max(1,goal.consecutive)))
+            goalHeader(goal,met:streak >= goal.consecutive,hasFollowup:!sessions.isEmpty)
+            Text(targetLabel)
+            goalBaseline(goal)
+            Text(latestLabel).font(.caption)
+            ProgressView(value:progress,total:required)
             Text("\(streak) consecutive qualifying sessions; \(goal.consecutive) required.").font(.caption)
-            if let date = goal.reviewDate {
-                Text("Review: " + date.formatted(date:.abbreviated,time:.omitted)).font(.caption)
-            }
-            if !goal.notes.isEmpty { Text(goal.notes).font(.caption) }
-            Button(goal.archived ? "Restore Goal" : "Archive Goal") {
-                var changed = goal; changed.archived.toggle(); _ = onSave(changed)
-            }.disabled(!canEdit)
-        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
-         .background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:8))
+            goalDetails(goal)
+        }
+        .padding(12)
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:8))
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
