@@ -489,7 +489,7 @@ private struct PlayerSession: Codable, Identifiable {
     var graphics: VisualMode
     var deviceModel: String
     var inputHand: String
-    var build = "2026.12.15e"
+    var build = "2026.12.15f"
     var protocolID: String? = nil
     var protocolCompleted: Bool? = nil
     var viewportWidth: Int? = nil
@@ -526,6 +526,9 @@ private struct PlayerSession: Codable, Identifiable {
         !changedSettings && viewportChanged != true && (viewportWidth ?? 0) > 0 && (viewportHeight ?? 0) > 0 &&
         targetsResolved == MeasurementProtocol.cities.count && rules.inputDevice != .unspecified
     }
+    var comparisonKey: String { [protocolID ?? "", build, rules.playProfile.rawValue, rules.inputDevice.rawValue, deviceModel.trimmingCharacters(in:.whitespacesAndNewlines), inputHand, viewportLabel].map { "\($0.count):\($0)" }.joined() }
+    var targetRate: Double? { targetsResolved > 0 ? Double(targetsHit)/Double(targetsResolved)*100 : nil }
+    var meanDelay: Double? { responseCount > 0 ? responseSum/Double(responseCount) : nil }
     var viewportLabel: String { "\(viewportWidth ?? 0) × \(viewportHeight ?? 0) pt" }
     var deviceLabel: String {
         let model = deviceModel.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -955,7 +958,7 @@ private final class BarrageGame: ObservableObject {
     func togglePause() {
         guard running && !waiting else { return }
         paused.toggle()
-        if paused { stopFiring(); if fixedSessionActive { session?.pauseCount = (session?.pauseCount ?? 0) + 1 } }
+        if paused { stopFiring(); if fixedSessionActive { let count = (session?.pauseCount ?? 0) + 1; session?.pauseCount = count } }
         message = paused ? "PAUSED" : "DEFEND THE CITIES"
     }
     func key(_ input: String) {
@@ -1326,7 +1329,8 @@ private final class BarrageGame: ObservableObject {
             if recording { _ = finishSession("Game over") }
         } else if spawned >= quota && meteorSpawned >= meteorQuota && meteors.isEmpty && hostiles.isEmpty && fallingBombs.isEmpty && defenses.isEmpty && bomber == nil && atomicShots.isEmpty && (!fixedSessionActive || !bursts.contains(where: { !$0.hostile })) {
             if fixedSessionActive {
-                session?.protocolCompleted = session?.targetsResolved == MeasurementProtocol.cities.count
+                let completed = session?.targetsResolved == MeasurementProtocol.cities.count
+                session?.protocolCompleted = completed
                 running = false; waiting = false; stopFiring()
                 _ = finishSession("Fixed measurement completed")
                 return
@@ -1561,6 +1565,7 @@ private struct LocalPlayerProfile: Codable, Identifiable {
     var preferredDevice: InputDevice = .unspecified
     var savedRules: GameRules? = nil
     var sessions: [PlayerSession]? = nil
+    var baselineIDs: [UUID]? = nil
 }
 
 private enum LocalPlayerStore {
@@ -1637,7 +1642,7 @@ private struct PlayerProfilePanel: View {
         do {
             // Re-read the current records so a failed read or another open window cannot erase other players.
             var updated = try LocalPlayerStore.load()
-            if let index = updated.firstIndex(where: { $0.id == p.id }) { p.sessions = updated[index].sessions; updated[index] = p }
+            if let index = updated.firstIndex(where: { $0.id == p.id }) { p.sessions = updated[index].sessions; p.baselineIDs = updated[index].baselineIDs; updated[index] = p }
             else { updated.append(p) }
             try LocalPlayerStore.save(updated)
             profiles = updated.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1760,6 +1765,21 @@ private struct PlayerProfilePanel: View {
             }
             if let id = selection, let saved = profiles.first(where: { $0.id == id }) {
                 DeviceComparisonPanel(records:saved.sessions ?? [])
+                PlayerProgressPanel(player:saved, canEdit:canWrite, onBaseline:{ id in
+                    do {
+                        var updated = try LocalPlayerStore.load()
+                        guard let index = updated.firstIndex(where: { $0.id == saved.id }),
+                              let record = updated[index].sessions?.first(where: { $0.id == id && $0.comparable }) else { return }
+                        let history = updated[index].sessions ?? []
+                        var ids = updated[index].baselineIDs ?? []
+                        ids.removeAll { existing in history.first(where: { $0.id == existing })?.comparisonKey == record.comparisonKey }
+                        ids.append(id)
+                        updated[index].baselineIDs = ids
+                        try LocalPlayerStore.save(updated)
+                        reload()
+                        status = "Personal baseline saved."
+                    } catch { status = error.localizedDescription }
+                })
             }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             Text("Optional local records are stored in the macOS Keychain, separately from saved battles and custom setups. Use a nickname or identifier if preferred. Session history is local and opt-in; clinical reports are not yet implemented. Suggestions are not clinical prescriptions; specialized input devices may require macOS pointer or keyboard emulation.")
@@ -1769,6 +1789,78 @@ private struct PlayerProfilePanel: View {
         .confirmationDialog("Delete this local player profile?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: remove)
             Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+private struct PlayerProgressPanel: View {
+    let player: LocalPlayerProfile
+    let canEdit: Bool
+    let onBaseline: (UUID) -> Void
+    private var records: [PlayerSession] { (player.sessions ?? []).filter { $0.comparable }.sorted { $0.started < $1.started } }
+    private var groups: [String:[PlayerSession]] { Dictionary(grouping:records,by:{ $0.comparisonKey }) }
+    private var orderedKeys: [String] { groups.keys.sorted { (groups[$0]?.last?.started ?? .distantPast) > (groups[$1]?.last?.started ?? .distantPast) } }
+    private func baseline(_ rows: [PlayerSession]) -> PlayerSession? {
+        rows.first(where: { (player.baselineIDs ?? []).contains($0.id) }) ?? rows.first
+    }
+    private func delta(_ latest: Double?, _ initial: Double?, unit: String) -> String {
+        guard let latest, let initial else { return "—" }
+        return String(format:"%+.1f",latest-initial) + unit
+    }
+    var body: some View {
+        DisclosureGroup("Personal baselines & progress") {
+            if records.isEmpty {
+                Text("Complete a fixed measurement with an identified device and stable playing area to establish a baseline.").font(.caption)
+            }
+            ForEach(orderedKeys,id:\.self) { key in
+                if let rows = groups[key], let first = baseline(rows), let last = rows.last {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(last.deviceLabel).font(.headline)
+                        Text("\(last.viewportLabel) • \(last.rules.playProfile.rawValue) • build \(last.build) • \(rows.count) sessions").font(.caption).foregroundStyle(.secondary)
+                        Text("Baseline: " + first.started.formatted(date:.abbreviated,time:.shortened) + ((player.baselineIDs ?? []).contains(first.id) ? " (selected)" : " (first eligible session)")).font(.caption)
+                        Text("Baseline \(first.targetsHit)/\(first.targetsResolved) → latest \(last.targetsHit)/\(last.targetsResolved) targets • " + delta(last.targetRate,first.targetRate,unit:" pp"))
+                        Text("First-shot delay change: " + delta(last.meanDelay,first.meanDelay,unit:" s") + " • response samples \(first.responseCount) → \(last.responseCount)").font(.caption)
+                        if rows.count > 1 {
+                            GeometryReader { geo in
+                                Path { path in
+                                    for (index,row) in rows.enumerated() {
+                                        let x = 5 + (geo.size.width-10)*CGFloat(index)/CGFloat(max(1,rows.count-1))
+                                        let y = 5 + (geo.size.height-10)*CGFloat(1-(row.targetRate ?? 0)/100)
+                                        if index == 0 { path.move(to:CGPoint(x:x,y:y)) }
+                                        else { path.addLine(to:CGPoint(x:x,y:y)) }
+                                    }
+                                }.stroke(Color.cyan,lineWidth:2)
+                            }.frame(height:55).accessibilityLabel("Target interception trend; exact values listed below")
+                        }
+                        ForEach(rows) { record in
+                            HStack {
+                                Text(record.started.formatted(date:.abbreviated,time:.shortened))
+                                Spacer()
+                                Text("\(record.targetsHit)/\(record.targetsResolved)")
+                                if record.id == first.id { Text("Baseline").foregroundStyle(.cyan) }
+                                else { Button("Set Baseline") { onBaseline(record.id) }.disabled(!canEdit) }
+                            }.font(.caption)
+                        }
+                    }.padding(.vertical,6)
+                    Divider()
+                }
+            }
+            if records.count > 1 {
+                Text("Recorded device transitions").font(.headline)
+                ForEach(Array(records.indices.dropFirst()),id:\.self) { i in
+                    if records[i-1].deviceLabel != records[i].deviceLabel {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(records[i].started.formatted(date:.abbreviated,time:.shortened))
+                            Text(records[i-1].deviceLabel + " → " + records[i].deviceLabel)
+                            Text("Observed target-rate change: " + delta(records[i].targetRate,records[i-1].targetRate,unit:" pp") + " (not attributable to device alone)")
+                            if records[i-1].viewportLabel != records[i].viewportLabel || records[i-1].build != records[i].build || records[i-1].rules.playProfile != records[i].rules.playProfile {
+                                Text("Playing area, profile or build also changed.").foregroundStyle(.orange)
+                            }
+                        }.font(.caption).padding(.vertical,3)
+                    }
+                }
+            }
+            Text("Baselines are personal, not age norms. Trends are grouped by protocol, build, profile, device, model, hand and playing area. Changes in performance do not establish clinical improvement. OS settings, physical setup and fatigue may still differ.").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -2108,8 +2200,8 @@ private struct BarrageWindow: View {
                             Text("VECTOR BARRAGE")
                                 .font(.system(size:19,weight:.black,design:.monospaced))
                                 .foregroundStyle(.white)
-                            Text("v2026.12.15e")
-                                .help("Source build identifier: v2026.12.15e")
+                            Text("v2026.12.15f")
+                                .help("Source build identifier: v2026.12.15f")
                                 .font(.system(size:10,weight:.medium,design:.monospaced))
                                 .foregroundStyle(.gray)
                         }
